@@ -427,6 +427,9 @@ test("Mobile & Tablet Playwright E2E verifies Android Back layering, manual clos
     const u = new URL(req.url || "/", "http://127.0.0.1");
     void router.handle(req, res, u);
   });
+  srv.on("upgrade", (req, socket, head) => {
+    router.handleUpgrade(req, socket, head);
+  });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
   t.after(async () => {
     router.close();
