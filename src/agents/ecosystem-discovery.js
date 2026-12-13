@@ -1154,9 +1154,14 @@ export function scanAgentEcosystem({
 
     const kernels = inspectEmbeddedKernelHints(dirPath);
     const skillDirs = [];
-    for (const rel of ["skills", path.join("workspace", "skills")]) {
+    for (const rel of [
+      "skills",
+      path.join("workspace", "skills"),
+      path.join("openclaw", "skills"),
+      path.join("openclaw", "workspace", "skills"),
+    ]) {
       const sk = path.join(dirPath, rel);
-      if (existsSync(sk)) skillDirs.push(sk);
+      if (existsSync(sk) && !skillDirs.includes(sk)) skillDirs.push(sk);
     }
     const exeCandidates = kind === "app"
       ? findExecutablesInsideAppDir(dirPath, [`${cleanName}.exe`, `${slug}.exe`, cleanName, slug, "openclaw", "openclaw.exe"], { platform, maxDepth: 3 })

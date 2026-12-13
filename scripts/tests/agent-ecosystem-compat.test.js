@@ -71,10 +71,24 @@ test("ecosystem-discovery scans MSIX Factory, Accio multi-account, shortcuts, uv
   await writeFile(lnkFile, Buffer.from(`LNK\0${mockLnkTarget}\0`, "utf16le"));
   assert.ok(extractShortcutTargets(lnkFile).some((p) => p.endsWith("Accio.exe")));
 
-  // 2. Factory MSIX LocalCache/Local multi-version sorting -> prefers 0.201.0 over 0.198.1
-  const facOld = path.join(localAppData, "Packages", "OpenAI.Codex_testpkg", "LocalCache", "Local", "Factory", "app-0.198.1", "resources", "bin", "droid.exe");
-  const facNew = path.join(localAppData, "Packages", "OpenAI.Codex_testpkg", "LocalCache", "Local", "Factory", "app-0.201.0", "resources", "bin", "droid.exe");
-  const facDesk = path.join(localAppData, "Packages", "OpenAI.Codex_testpkg", "LocalCache", "Local", "Factory", "app-0.201.0", "factory-desktop.exe");
+  // 2. Factory multi-version sorting -> prefers 0.201.0 over 0.198.1 (MSIX LocalCache on Windows, .app/app dir on POSIX)
+  const facExeName = process.platform === "win32" ? "droid.exe" : "droid";
+  const facOld =
+    process.platform === "win32"
+      ? path.join(localAppData, "Packages", "OpenAI.Codex_testpkg", "LocalCache", "Local", "Factory", "app-0.198.1", "resources", "bin", facExeName)
+      : process.platform === "darwin"
+        ? path.join(home, "Applications", "Factory.app", "Contents", "app-0.198.1", "resources", "bin", facExeName)
+        : path.join(home, "Applications", "Factory", "app-0.198.1", "resources", "bin", facExeName);
+  const facNew =
+    process.platform === "win32"
+      ? path.join(localAppData, "Packages", "OpenAI.Codex_testpkg", "LocalCache", "Local", "Factory", "app-0.201.0", "resources", "bin", facExeName)
+      : process.platform === "darwin"
+        ? path.join(home, "Applications", "Factory.app", "Contents", "app-0.201.0", "resources", "bin", facExeName)
+        : path.join(home, "Applications", "Factory", "app-0.201.0", "resources", "bin", facExeName);
+  const facDesk =
+    process.platform === "win32"
+      ? path.join(localAppData, "Packages", "OpenAI.Codex_testpkg", "LocalCache", "Local", "Factory", "app-0.201.0", "factory-desktop.exe")
+      : path.join(path.dirname(path.dirname(path.dirname(facNew))), "factory-desktop");
   await mkdir(path.dirname(facOld), { recursive: true });
   await mkdir(path.dirname(facNew), { recursive: true });
   await writeFile(facOld, "old", "utf8");
