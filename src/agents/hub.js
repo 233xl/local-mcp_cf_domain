@@ -329,6 +329,7 @@ export class AgentHub {
     this._sessionQueues = new Map();
     this._drainingKeys = new Set();
     this._inspectingTasks = new Set();
+    this._inspectInFlight = new Map();
     this._approvalNotifiedKeys = new Map();
     this._monitorTimer = null;
     this._unsubStoreOutput = this.store.onOutputChunk(({ taskId, chunk }) => {
@@ -2660,41 +2661,53 @@ export class AgentHub {
     if (task.transport === "acp" || this.acpManager.hasTask(task.taskId)) {
       return task;
     }
-    if (this._inspectingTasks.has(taskId)) {
-      return task;
+    const existingPromise = this._inspectInFlight.get(taskId);
+    if (existingPromise) {
+      return await existingPromise;
     }
 
-    const prevStatus = task.status;
-    const provider = this.providers.get(task.engine);
-    if (provider?.inspect) {
-      this._inspectingTasks.add(taskId);
-      let inspected = null;
-      try {
-        inspected = await provider.inspect(task).catch((err) => {
-          console.error(`[AgentHub] provider.inspect failed for ${task.taskId}:`, err instanceof Error ? err.message : String(err));
-          return null;
-        });
-      } finally {
-        this._inspectingTasks.delete(taskId);
-      }
-      if (inspected) {
-        task = this.store.updateTask(task.taskId, inspected) || task;
-        if (task.targetAgent && (TERMINAL_TASK_STATUSES.has(task.status) || task.status === "input_required")) {
-          this._syncRegisteredAgentStatus(task.targetAgent);
-        }
-        if (task.status !== prevStatus) {
-          this.emitChange({
-            type: "task_updated",
-            taskId: task.taskId,
-            engine: task.engine,
-            sessionId: task.sessionId || "",
-            status: task.status,
-            uiStatus: formatTaskUiStatus(task),
+    const runRefresh = (async () => {
+      let current = this.store.getTask(taskId) || task;
+      const prevStatus = current.status;
+      const provider = this.providers.get(current.engine);
+      if (provider?.inspect) {
+        this._inspectingTasks.add(taskId);
+        let inspected = null;
+        try {
+          inspected = await provider.inspect(current).catch((err) => {
+            console.error(`[AgentHub] provider.inspect failed for ${current.taskId}:`, err instanceof Error ? err.message : String(err));
+            return null;
           });
+        } finally {
+          this._inspectingTasks.delete(taskId);
         }
+        if (inspected) {
+          current = this.store.updateTask(current.taskId, inspected) || current;
+          if (current.targetAgent && (TERMINAL_TASK_STATUSES.has(current.status) || current.status === "input_required")) {
+            this._syncRegisteredAgentStatus(current.targetAgent);
+          }
+          if (current.status !== prevStatus) {
+            this.emitChange({
+              type: "task_updated",
+              taskId: current.taskId,
+              engine: current.engine,
+              sessionId: current.sessionId || "",
+              status: current.status,
+              uiStatus: formatTaskUiStatus(current),
+            });
+          }
+        }
+      }
+      return current;
+    })();
+    this._inspectInFlight.set(taskId, runRefresh);
+    try {
+      return await runRefresh;
+    } finally {
+      if (this._inspectInFlight.get(taskId) === runRefresh) {
+        this._inspectInFlight.delete(taskId);
       }
     }
-    return task;
   }
 
   _formatTaskView(task) {

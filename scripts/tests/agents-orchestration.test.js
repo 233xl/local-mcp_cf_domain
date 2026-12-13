@@ -5239,7 +5239,12 @@ test("Dispatch reliability: Antigravity busy queueing vs interrupt=true, waiting
     args: { questions: [{ question: "Should I apply migration?" }] },
   });
   await writeAgTranscript(agEntries, Date.now() + 250_000);
-  const agWaitingPoll = await hub.getOrUpdateResult({ task_id: agTask3.task.taskId, from_agent: "coordinator" });
+  let agWaitingPoll = null;
+  for (let i = 0; i < 20; i += 1) {
+    agWaitingPoll = await hub.getOrUpdateResult({ task_id: agTask3.task.taskId, from_agent: "coordinator" });
+    if (agWaitingPoll.task.status === "input_required") break;
+    await new Promise((res) => setTimeout(res, 25));
+  }
   assert.equal(agWaitingPoll.task.status, "input_required");
   assert.equal(agWaitingPoll.task.uiStatus, "waiting");
   assert.ok(agWaitingPoll.inboxPiggyback?.unreadCount >= 1);
@@ -5290,7 +5295,12 @@ test("Dispatch reliability: Antigravity busy queueing vs interrupt=true, waiting
 
   // Now DSH enters waiting for approval (string fallback + approval/asked from session/events)
   dshPendingInput = ["approval"];
-  const dshPoll = await hub.getOrUpdateResult({ task_id: dshT1.task.taskId, from_agent: "coordinator" });
+  let dshPoll = null;
+  for (let i = 0; i < 20; i += 1) {
+    dshPoll = await hub.getOrUpdateResult({ task_id: dshT1.task.taskId, from_agent: "coordinator" });
+    if (dshPoll.task.status === "input_required") break;
+    await new Promise((res) => setTimeout(res, 25));
+  }
   assert.equal(dshPoll.task.status, "input_required");
   assert.equal(dshPoll.task.uiStatus, "waiting_approval");
   assert.equal(dshPoll.task.inputRequests?.dsh_approval?.requestId, "dsh-req-42");
