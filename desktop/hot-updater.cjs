@@ -690,12 +690,14 @@ function findLkgRollbackCandidate({
 } = {}) {
   if (!execPath) return "";
   if (platform === "win32") {
-    const installDir = path.win32.dirname(path.win32.resolve(String(execPath)));
-    const candidates = [path.win32.join(installDir, "resources", "app.lkg")];
+    const rawExec = String(execPath);
+    const pWin = process.platform !== "win32" && rawExec.startsWith("/") ? path.posix : path.win32;
+    const installDir = pWin.dirname(pWin.resolve(rawExec));
+    const candidates = [pWin.join(installDir, "resources", "app.lkg")];
     if (mode === "portable") {
-      candidates.push(path.win32.join(installDir, ".LocalMCP-lkg"));
+      candidates.push(pWin.join(installDir, ".LocalMCP-lkg"));
     } else {
-      candidates.push(path.win32.join(path.win32.dirname(installDir), "LocalMCP.lkg"));
+      candidates.push(pWin.join(pWin.dirname(installDir), "LocalMCP.lkg"));
     }
     for (const candidate of candidates) {
       try {

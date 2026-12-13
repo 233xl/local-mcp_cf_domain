@@ -98,6 +98,26 @@ test("boot-health normal --hot-relaunch stays at 0 crashes while 3 consecutive c
   hotUpdater.recordUpdateApplySuccess(dataDir, version, { nowMs: 2_010_000 });
   assert.equal(hotUpdater.readBootHealthState(dataDir)?.healthy, true);
   assert.equal(hotUpdater.isUpdateBlockedByCircuit(dataDir, version).blocked, false);
+
+  // macOS .app.bak rollback candidate discovery on crash circuit trip
+  const macAppExe = path.join(tmpDir, "Apps", "LocalMCP.app", "Contents", "MacOS", "LocalMCP");
+  const macBakDir = path.join(tmpDir, "Apps", "LocalMCP.app.bak-123456");
+  const macDataDir = path.join(tmpDir, "mac-data");
+  await mkdir(path.dirname(macAppExe), { recursive: true });
+  await mkdir(macBakDir, { recursive: true });
+  await writeFile(macAppExe, "#!/bin/sh\n", "utf8");
+  const macEval = hotUpdater.evaluateBootCrashCircuit({
+    dataDir: macDataDir,
+    version,
+    consecutiveCrashes: 3,
+    execPath: macAppExe,
+    mode: "installed",
+    platform: "darwin",
+    nowMs: 2_020_000,
+  });
+  assert.equal(macEval.tripped, true);
+  assert.equal(path.resolve(macEval.lkgCandidate), path.resolve(macBakDir));
+  assert.equal(macEval.circuitEntry?.circuitOpen, true);
 });
 
 test("real Electron --hot-relaunch --silent lifecycle with isolated LOCAL_MCP_DATA_DIR and --user-data-dir", async (t) => {
