@@ -441,8 +441,24 @@ with sync_playwright() as p:
     page.click('.modal-head [data-action="close-modals"]')
     page.wait_for_timeout(80)
     page.click('#detail-header-region [data-action="back-list"]')
+    mob_list_state = page.evaluate("""() => {
+        const brand = document.querySelector('.brand-title');
+        const drawer = document.getElementById('mobile-filter-drawer');
+        const rtt = document.querySelector('.mobile-only-rtt .link-rtt-pill');
+        return {
+            brandClipped: brand ? brand.scrollWidth > brand.clientWidth + 1 : true,
+            drawerHidden: drawer ? getComputedStyle(drawer).display === 'none' : false,
+            rttVisible: rtt ? getComputedStyle(rtt).display !== 'none' && rtt.getBoundingClientRect().width > 0 : false,
+        };
+    }""")
+    assert not mob_list_state["brandClipped"], f"375x812 brand-title clipped: {mob_list_state}"
+    assert mob_list_state["drawerHidden"], f"375x812 filter drawer should be collapsed by default: {mob_list_state}"
+    assert mob_list_state["rttVisible"], f"375x812 link-rtt-pill should be visible: {mob_list_state}"
     for act in ("open-quota", "open-perms"):
-        page.click(f'.topbar-actions [data-action="{act}"]')
+        page.click('.topbar-actions [data-action="toggle-topbar-menu"]')
+        page.wait_for_selector('.topbar-more-popover', timeout=3000)
+        inspect_common(page, f"topbar-menu-{act}-375x812")
+        page.click(f'.topbar-more-popover [data-action="{act}"]')
         page.wait_for_selector(".modal-card", timeout=5000)
         inspect_common(page, f"modal-{act}-375x812")
         page.click('.modal-head [data-action="close-modals"]')

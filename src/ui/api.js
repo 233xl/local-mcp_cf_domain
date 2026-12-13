@@ -48,6 +48,7 @@ import { parseSessionFilterValues } from "./ui-db.js";
 
 const UI_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(UI_DIR, "public");
+const PUBLIC_DIST_DIR = path.join(UI_DIR, "public-dist");
 const COOKIE_NAME = "lmcp_ui_sess";
 const COOKIE_TTL_SECONDS = 30 * 24 * 3600;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
@@ -366,6 +367,7 @@ export function createUiRouter({
   imgCacheDir,
   attachmentsDir,
   publicDir = PUBLIC_DIR,
+  publicDistDir,
   uiDir = UI_DIR,
 }) {
   const loginFailures = new Map();
@@ -374,7 +376,13 @@ export function createUiRouter({
   const sessionStream = createSessionStreamManager({ sessionCtl });
   const shellMgr = createShellManager({ config });
   const imgCache = createImagePreviewCache({ homeDir, cacheDir: imgCacheDir });
-  const staticAssets = createUiStaticAssets({ publicDir, uiDir });
+  const resolvedDistDir =
+    publicDistDir !== undefined
+      ? publicDistDir
+      : path.resolve(publicDir) === path.resolve(PUBLIC_DIR)
+      ? PUBLIC_DIST_DIR
+      : "";
+  const staticAssets = createUiStaticAssets({ publicDir, publicDistDir: resolvedDistDir, uiDir });
   const attachmentStore = createAttachmentStore({
     homeDir,
     attachmentsDir,
@@ -757,7 +765,7 @@ export function createUiRouter({
         staticAssets.serveVersionManifest(req, res, { securityHeaders: SECURITY_HEADERS });
         return true;
       }
-      const mappedRelFile = STATIC_ROUTE_FILES.get(pathname);
+      const mappedRelFile = STATIC_ROUTE_FILES.get(pathname) || staticAssets.resolveRoute?.(pathname);
       if (mappedRelFile) {
         staticAssets.serveAsset(req, res, url, mappedRelFile, { securityHeaders: SECURITY_HEADERS });
         return true;
@@ -853,6 +861,17 @@ export function createUiRouter({
     // All endpoints below require authenticated UI session
     if (!isUiAuthenticated(req, url)) {
       sendJson(res, 401, { ok: false, error: requestCopy(req).auth.sessionExpired }, SECURITY_HEADERS);
+      return true;
+    }
+
+    if (req.method === "GET" && pathname === "/api/ui/ping") {
+      sendJson(
+        res,
+        200,
+        { ok: true, t: Date.now() },
+        { ...SECURITY_HEADERS, "Cache-Control": "no-store" },
+        req
+      );
       return true;
     }
 

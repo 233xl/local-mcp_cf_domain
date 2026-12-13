@@ -118,6 +118,31 @@ if (existsSync(rendererIndex)) {
   }
 }
 
+const webDistDir = path.join("src", "ui", "public-dist");
+const webDistMetaPath = path.join(webDistDir, ".build-meta.json");
+if (existsSync(webDistDir)) {
+  if (!existsSync(webDistMetaPath)) {
+    console.error(`Stale or incomplete web bundle in ${webDistDir}: missing .build-meta.json (run: npm run ui:web)`);
+    process.exit(1);
+  }
+  const { computeUiSourceDigest } = await import("../src/ui/static-assets.js");
+  const expectedWebDigest = computeUiSourceDigest({
+    publicDir: path.resolve("src/ui/public"),
+    uiDir: path.resolve("src/ui"),
+  });
+  const webDistMeta = JSON.parse(readFileSync(webDistMetaPath, "utf8"));
+  if (webDistMeta?.sourceDigest !== expectedWebDigest) {
+    console.error(`Stale web bundle in ${webDistDir}: sourceDigest=${webDistMeta?.sourceDigest} !== expected=${expectedWebDigest} (run: npm run ui:web)`);
+    process.exit(1);
+  }
+  for (const rel of ["index.html", "styles.css", "theme-init.js", "app.js", "workspace-kit.js"]) {
+    if (!existsSync(path.join(webDistDir, rel))) {
+      console.error(`Incomplete web bundle in ${webDistDir}: missing ${rel} (run: npm run ui:web)`);
+      process.exit(1);
+    }
+  }
+}
+
 if (process.platform === "win32") {
   for (const psFile of ["scripts/install.ps1", "desktop/win-uninstall-cleanup.ps1"]) {
     if (!existsSync(psFile)) continue;

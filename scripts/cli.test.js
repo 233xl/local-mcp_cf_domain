@@ -24,7 +24,7 @@ test("isolated daemon starts, reports the actual server, stops and resumes", asy
   fs.mkdirSync(root);
   const cli = (...args) => execFileSync(process.execPath, ["bin/cli.js", "--lang", "en", ...args],
     { env: { ...process.env, HOME: dir, USERPROFILE: dir }, encoding: "utf8", timeout: 45000 }).trim();
-  t.after(() => { try { cli("stop"); } finally { fs.rmSync(dir, { recursive: true, force: true }); } });
+  t.after(() => { try { cli("stop"); } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } });
   const sock = net.createServer();
   await new Promise(resolve => sock.listen(0, "127.0.0.1", resolve));
   const port = sock.address().port;

@@ -497,8 +497,9 @@ async function main() {
 
   const skipSetup = process.argv.includes("--portable-only");
 
-  console.log("[release] Building renderer UI and Windows icon...");
+  console.log("[release] Building renderer UI, Web UI bundle, and Windows icon...");
   execSync("npm run desktop:ui", { cwd: ROOT_DIR, stdio: "inherit", windowsHide: true });
+  execSync("npm run ui:web", { cwd: ROOT_DIR, stdio: "inherit", windowsHide: true });
   const icoPath = buildWindowsIcon();
 
   fs.mkdirSync(RELEASE_DIR, { recursive: true });

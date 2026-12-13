@@ -63,8 +63,9 @@ async function main() {
     throw new Error("macOS release build must run on macOS.");
   }
 
-  console.log("[mac-release] Building renderer UI...");
+  console.log("[mac-release] Building renderer UI and Web UI bundle...");
   execSync("npm run desktop:ui", { cwd: ROOT_DIR, stdio: "inherit", windowsHide: true });
+  execSync("npm run ui:web", { cwd: ROOT_DIR, stdio: "inherit", windowsHide: true });
 
   fs.mkdirSync(RELEASE_DIR, { recursive: true });
   const stageDir = path.join(RELEASE_DIR, "_mac-stage");

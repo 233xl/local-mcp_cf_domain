@@ -152,12 +152,15 @@ test("ES module submodule imports, manifest, and CSS font URLs carry synchronize
   const appJs = await appRes.text();
   assert.ok(appJs.includes(`from "/assets/copy.js?v=${version}"`));
   assert.ok(appJs.includes(`from "/assets/markdown.js?v=${version}"`));
-  assert.ok(appJs.includes(`from "/assets/media-preview.js?v=${version}"`));
-  assert.ok(appJs.includes(`from "/assets/preview-routing.js?v=${version}"`));
-  assert.ok(appJs.includes(`from "/assets/syntax-highlight.js?v=${version}"`));
-  assert.ok(appJs.includes(`from "/assets/code-editor-helpers.js?v=${version}"`));
   assert.ok(appJs.includes(`from "/assets/secret-env-helpers.js?v=${version}"`));
   assert.ok(appJs.includes(`from "/assets/turn-timeline.js?v=${version}"`));
+  assert.ok(appJs.includes(`import("/assets/workspace-kit.js?v=${version}")`));
+
+  const kitJs = await (await fetch(`${origin}/assets/workspace-kit.js?v=${version}`)).text();
+  assert.ok(kitJs.includes(`from "/assets/media-preview.js?v=${version}"`));
+  assert.ok(kitJs.includes(`from "/assets/preview-routing.js?v=${version}"`));
+  assert.ok(kitJs.includes(`from "/assets/syntax-highlight.js?v=${version}"`));
+  assert.ok(kitJs.includes(`from "/assets/code-editor-helpers.js?v=${version}"`));
 
   const editorHelpersJs = await (await fetch(`${origin}/assets/code-editor-helpers.js?v=${version}`)).text();
   assert.ok(editorHelpersJs.includes(`from "/assets/syntax-highlight.js?v=${version}"`));

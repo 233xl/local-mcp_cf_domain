@@ -38,8 +38,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build desktop renderer UI
-        run: npm run desktop:ui
+      - name: Build desktop renderer UI & Web bundle
+        run: |
+          npm run desktop:ui
+          npm run ui:web
 
       - name: Syntax check & test registration gate
         run: npm run check

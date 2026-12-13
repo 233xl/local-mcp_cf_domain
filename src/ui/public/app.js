@@ -21,23 +21,7 @@ import {
   resolveUiLocale,
 } from "/assets/copy.js";
 import { escHtml as esc, parseFileLink, renderDiffLines, renderMarkdown } from "/assets/markdown.js";
-import {
-  disposeWorkspaceMediaState,
-  initWorkspaceMediaPreview,
-  renderWorkspaceEntryIcon,
-  renderWorkspaceMediaBody,
-  toggleImagePreviewChannel,
-} from "/assets/media-preview.js";
-import {
-  isVisualPreviewRouteKind,
-  parseDelimitedTable,
-  resolveCsvDelimiter,
-  resolvePreviewRouteKind,
-  supportsSourceEditingToggle,
-} from "/assets/preview-routing.js";
-import { applyEditorEnterIndent, applyEditorShiftTabOutdent, applyEditorTabIndent, buildLineNumbersText, countCodeLines, getGutterDigitWidth, renderCodeEditorMarkup, renderCodePreviewMarkup, renderEditorHighlightHtml, EDITOR_HIGHLIGHT_DEBOUNCE_LINES, EDITOR_HIGHLIGHT_DEBOUNCE_MS } from "/assets/code-editor-helpers.js";
 import { buildEnvSafeReplacement, detectPotentialSecret } from "/assets/secret-env-helpers.js";
-import { highlightCode, resolveLanguageFromPath } from "/assets/syntax-highlight.js";
 import {
   enqueueToastItem,
   markToastLeaving,
@@ -67,6 +51,64 @@ import {
   resolveRunningPhaseInfo,
 } from "/assets/turn-timeline.js";
 
+let workspaceKitMod = null;
+let workspaceKitPromise = null;
+let highlightRefreshQueued = false;
+
+function scheduleLazyHighlightRefresh() {
+  if (highlightRefreshQueued || workspaceKitMod) return;
+  highlightRefreshQueued = true;
+  void ensureWorkspaceKit().catch(() => {
+    highlightRefreshQueued = false;
+  });
+}
+
+globalThis.__lmcpRequestHighlightRefresh = scheduleLazyHighlightRefresh;
+
+async function ensureWorkspaceKit() {
+  if (workspaceKitMod) return workspaceKitMod;
+  if (!workspaceKitPromise) {
+    workspaceKitPromise = import("/assets/workspace-kit.js")
+      .then((mod) => {
+        workspaceKitMod = mod;
+        if (typeof mod?.highlightCode === "function") {
+          globalThis.__lmcpHighlightCode = mod.highlightCode;
+        }
+        if (highlightRefreshQueued) {
+          highlightRefreshQueued = false;
+          let invalidated = false;
+          for (const [k, v] of markdownHtmlCache.entries()) {
+            if (typeof v === "string" && v.includes('<pre class="md-pre">')) {
+              markdownHtmlCache.delete(k);
+              invalidated = true;
+            }
+          }
+          if (invalidated && typeof patchLiveRegions === "function" && state.activeDetail) {
+            patchLiveRegions({ forceTimeline: true });
+          }
+        }
+        return mod;
+      })
+      .catch((err) => {
+        workspaceKitPromise = null;
+        highlightRefreshQueued = false;
+        throw err;
+      });
+  }
+  return workspaceKitPromise;
+}
+
+function wkDisposeMedia(openFile) {
+  workspaceKitMod?.disposeWorkspaceMediaState?.(openFile);
+}
+
+function wkEntryIcon(ent) {
+  if (workspaceKitMod?.renderWorkspaceEntryIcon) {
+    return workspaceKitMod.renderWorkspaceEntryIcon(ent, ICONS);
+  }
+  return ent?.kind === "dir" ? ICONS.folder : ICONS.fileText;
+}
+
 let UI_COPY = getUiCopy(localStorage.getItem("lmcp_ui_lang") || "auto");
 
 const ICON_ATTR = 'viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"';
@@ -91,7 +133,6 @@ const ICONS = {
   think: `<svg width="14" height="14" ${ICON_ATTR}><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>`,
   layers: `<svg width="14" height="14" ${ICON_ATTR}><polygon points="12 2 2 7 12 12 22 7 12 2"></polygon><polyline points="2 17 12 22 22 17"></polyline><polyline points="2 12 12 17 22 12"></polyline></svg>`,
   fileRead: `<svg width="14" height="14" ${ICON_ATTR}><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>`,
-  image: `<svg width="14" height="14" ${ICON_ATTR}><rect x="3" y="3" width="18" height="18" rx="2"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><polyline points="21 15 16 10 5 21"></polyline></svg>`,
   fileEdit: `<svg width="14" height="14" ${ICON_ATTR}><path d="M12 20h9"></path><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"></path></svg>`,
   globe: `<svg width="14" height="14" ${ICON_ATTR}><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>`,
   agent: `<svg width="14" height="14" ${ICON_ATTR}><rect x="4" y="4" width="16" height="16" rx="2"></rect><rect x="9" y="9" width="6" height="6"></rect></svg>`,
@@ -127,6 +168,8 @@ const ICONS = {
   filePlus: `<svg width="14" height="14" ${ICON_ATTR}><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="12" y1="18" x2="12" y2="12"></line><line x1="9" y1="15" x2="15" y2="15"></line></svg>`,
   folderPlus: `<svg width="14" height="14" ${ICON_ATTR}><path d="M12 10v6"></path><path d="M9 13h6"></path><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"></path></svg>`,
   checkSquare: `<svg width="14" height="14" ${ICON_ATTR}><polyline points="9 11 12 14 22 4"></polyline><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path></svg>`,
+  moreHorizontal: `<svg width="15" height="15" ${ICON_ATTR}><circle cx="12" cy="12" r="1"></circle><circle cx="19" cy="12" r="1"></circle><circle cx="5" cy="12" r="1"></circle></svg>`,
+  activity: `<svg width="13" height="13" ${ICON_ATTR}><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>`,
 };
 
 const mqPhone = window.matchMedia("(max-width: 639px)");
@@ -509,8 +552,26 @@ const state = {
   hasMore: false,
   nextOffset: 0,
   listLoading: false,
+  listFetching: false,
   loadingMore: false,
   loadingProjectKey: "",
+  visibleRecentLimit: 40,
+  visibleProjectGroupLimit: 20,
+  sessionListScrollTop: 0,
+  mobileFilterExpanded: false,
+  mobileTopMenuOpen: false,
+  rttPopoverOpen: false,
+  rttPopoverOrigin: "",
+  sseState: "idle",
+  netStats: {
+    lastRttMs: null,
+    avgRttMs: null,
+    probing: false,
+    probeMinMs: null,
+    consecutiveFailures: 0,
+    online: typeof navigator !== "undefined" ? navigator.onLine !== false : true,
+    lastMeasuredAt: 0,
+  },
   loadingDetailFor: "",
   showDetailSkeleton: "",
   loadingOlderFor: "",
@@ -520,6 +581,7 @@ const state = {
   pagedSessions: new Set(),
   sessionView: localStorage.getItem("lmcp_ui_session_view") || "projects",
   expandedProjects: new Map(), // projectKey -> boolean
+  projectItemWindow: new Map(), // projectKey -> visible cap
   anchoredProjectOrder: [],
   listRefreshPaused: false,
   listHovering: false,
@@ -653,6 +715,7 @@ const state = {
 const detailCache = new Map();
 const markdownHtmlCache = new Map();
 const inflightPrefetch = new Set();
+const inflightPrefetchPromises = new Map();
 const prefetchCooldown = new Map();
 const readingAnchorMemMap = loadReadingAnchorsMap(getSafeSessionStorage());
 const workspaceContextMemMap = loadWorkspaceContextsMap(getSafeLocalStorage());
@@ -675,6 +738,7 @@ let activePrefetchCtl = null;
 let activePrefetchId = "";
 let detailSkeletonTimer = null;
 let prefetchTimer = null;
+let listSentinelObserver = null;
 let anchorPersistTimer = null;
 let rightScrollPersistTimer = null;
 let filterRefreshTimer = null;
@@ -1307,7 +1371,13 @@ function renderThemeDotsMarkup(curMode, extraClass = "") {
 function renderThemeToggleButton({ variant = "topbar" } = {}) {
   const meta = getThemeMeta(state.theme);
   const isAuth = variant === "auth";
-  const cls = isAuth ? "btn btn-ghost theme-toggle-btn" : "btn btn-icon-mobile theme-toggle-btn";
+  const isMenu = variant === "menu";
+  if (isMenu) {
+    return `<button type="button" class="topbar-more-item" data-action="toggle-theme" data-theme-mode="${esc(meta.cur)}" title="${esc(meta.tooltip)}" aria-label="${esc(meta.tooltip)}"><span class="topbar-more-item-main">${meta.icon}<span>${esc(meta.label)}</span></span>${renderThemeDotsMarkup(meta.cur)}</button>`;
+  }
+  const cls = isAuth
+    ? "btn btn-ghost theme-toggle-btn"
+    : "btn btn-icon-mobile theme-toggle-btn desktop-topbar-action";
   const labelHtml = isAuth
     ? `<span>${esc(meta.label)}</span>`
     : `<span class="btn-label-desktop">${esc(meta.label)}</span>`;
@@ -1548,15 +1618,210 @@ function toolCategoryLabel(variant) {
   return UI_COPY.session.toolCategories?.[variant] || UI_COPY.session.toolCategories?.others || "工具";
 }
 
+function nowPerfMs() {
+  return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+}
+
+function recordNetworkRtt(rttMs) {
+  const clean = Math.max(1, Math.round(Number(rttMs) || 0));
+  const ns = state.netStats;
+  ns.lastRttMs = clean;
+  ns.avgRttMs = ns.avgRttMs === null ? clean : Math.round(ns.avgRttMs * 0.65 + clean * 0.35);
+  ns.consecutiveFailures = 0;
+  ns.online = true;
+  ns.lastMeasuredAt = Date.now();
+  patchNetworkStatusPill();
+}
+
+function recordNetworkFailure() {
+  const ns = state.netStats;
+  ns.consecutiveFailures = Number(ns.consecutiveFailures || 0) + 1;
+  patchNetworkStatusPill();
+}
+
+function resolveNetworkPillView() {
+  const wb = wbCopy();
+  const ns = state.netStats;
+  if (ns.probing) {
+    return {
+      tone: "gold",
+      label: wb.rttProbing || "Probing…",
+      title: wb.rttTitle || "Link latency",
+    };
+  }
+  if (ns.online === false) {
+    return {
+      tone: "err",
+      label: wb.rttOffline || "Offline",
+      title: wb.rttTitle || "Link latency",
+    };
+  }
+  if (ns.consecutiveFailures > 0 || state.sseState === "reconnecting") {
+    return {
+      tone: "err",
+      label: wb.rttReconnecting || "Reconnecting…",
+      title: wb.rttTitle || "Link latency",
+    };
+  }
+  if (ns.lastRttMs === null) {
+    return {
+      tone: "muted",
+      label: wb.rttPending || "--ms",
+      title: wb.rttTitle || "Link latency",
+    };
+  }
+  const ms = ns.lastRttMs;
+  if (ms >= 350) {
+    return {
+      tone: "warn",
+      label: (wb.rttSlow || "{ms}ms · Slow").replace("{ms}", String(ms)),
+      title: wb.rttTitle || "Link latency",
+    };
+  }
+  if (ms >= 120) {
+    return {
+      tone: "gold",
+      label: (wb.rttGood || "{ms}ms").replace("{ms}", String(ms)),
+      title: wb.rttTitle || "Link latency",
+    };
+  }
+  return {
+    tone: "ok",
+    label: (wb.rttGood || "{ms}ms").replace("{ms}", String(ms)),
+    title: wb.rttTitle || "Link latency",
+  };
+}
+
+function renderLinkRttPopoverMarkup(originKey = "") {
+  if (!state.rttPopoverOpen || (originKey && state.rttPopoverOrigin !== originKey)) return "";
+  const wb = wbCopy();
+  const ns = state.netStats;
+  const view = resolveNetworkPillView();
+  const lastText = ns.lastRttMs !== null ? `${ns.lastRttMs}ms` : wb.rttPending || "--ms";
+  const avgText = ns.avgRttMs !== null ? `${ns.avgRttMs}ms` : wb.rttPending || "--ms";
+  const modeText =
+    state.connectionMode === "local"
+      ? "LOCAL"
+      : window.location.protocol === "https:"
+      ? "TUNNEL / HTTPS"
+      : "HTTP";
+  return `
+    <div class="combo-popover rtt-popover" id="rtt-popover" data-combo-popover="rtt" data-rtt-origin="${esc(originKey || state.rttPopoverOrigin || "desktop")}">
+      <div class="rtt-popover-head">
+        <span class="rtt-popover-title">${esc(wb.rttPopoverTitle || "Link Latency")}</span>
+        <span class="status-pill rtt-pill-badge tone-${esc(view.tone)}">
+          <span class="status-dot"></span>
+          <span>${esc(view.label)}</span>
+        </span>
+      </div>
+      <div class="rtt-popover-rows">
+        <div class="rtt-popover-row"><span>${esc(wb.rttLastLabel || "Last RTT")}</span><strong data-rtt-field="last">${esc(lastText)}</strong></div>
+        <div class="rtt-popover-row"><span>${esc(wb.rttAvgLabel || "Avg RTT")}</span><strong data-rtt-field="avg">${esc(avgText)}</strong></div>
+        <div class="rtt-popover-row"><span>${esc(wb.rttModeLabel || "Mode")}</span><strong data-rtt-field="mode">${esc(modeText)}</strong></div>
+      </div>
+      <div class="rtt-popover-foot">
+        <button type="button" class="btn btn-gold btn-compact" data-action="probe-link-rtt" ${ns.probing ? "disabled" : ""}>
+          ${ICONS.activity}
+          <span>${esc(ns.probing ? wb.rttProbing || "Probing…" : wb.rttTestBtn || "Probe Now")}</span>
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function renderLinkRttPillMarkup(variantClass = "", originKey = "desktop") {
+  const view = resolveNetworkPillView();
+  return `
+    <div class="rtt-wrap ${esc(variantClass)}" data-rtt-origin="${esc(originKey)}">
+      <button
+        type="button"
+        class="link-rtt-pill tone-${esc(view.tone)}${state.netStats.probing ? " is-probing" : ""}"
+        data-action="toggle-rtt-popover"
+        title="${esc(view.title)}"
+        aria-label="${esc(view.title)}: ${esc(view.label)}"
+      >
+        <span class="status-dot"></span>
+        <span class="link-rtt-text">${esc(view.label)}</span>
+      </button>
+      ${renderLinkRttPopoverMarkup(originKey)}
+    </div>
+  `;
+}
+
+function patchNetworkStatusPill() {
+  const wb = wbCopy();
+  const ns = state.netStats;
+  const view = resolveNetworkPillView();
+  for (const btn of document.querySelectorAll(".link-rtt-pill")) {
+    btn.className = `link-rtt-pill tone-${view.tone}${ns.probing ? " is-probing" : ""}`;
+    btn.title = view.title;
+    btn.setAttribute("aria-label", `${view.title}: ${view.label}`);
+    const txt = btn.querySelector(".link-rtt-text");
+    if (txt && txt.textContent !== view.label) txt.textContent = view.label;
+  }
+  const pop = document.getElementById("rtt-popover");
+  if (state.rttPopoverOpen && pop) {
+    const badge = pop.querySelector(".rtt-pill-badge");
+    if (badge) {
+      badge.className = `status-pill rtt-pill-badge tone-${view.tone}`;
+      const badgeText = badge.querySelector("span:last-child");
+      if (badgeText && badgeText.textContent !== view.label) badgeText.textContent = view.label;
+    }
+    const lastEl = pop.querySelector('[data-rtt-field="last"]');
+    if (lastEl) lastEl.textContent = ns.lastRttMs !== null ? `${ns.lastRttMs}ms` : wb.rttPending || "--ms";
+    const avgEl = pop.querySelector('[data-rtt-field="avg"]');
+    if (avgEl) avgEl.textContent = ns.avgRttMs !== null ? `${ns.avgRttMs}ms` : wb.rttPending || "--ms";
+    const probeBtn = pop.querySelector('[data-action="probe-link-rtt"]');
+    if (probeBtn) {
+      probeBtn.disabled = Boolean(ns.probing);
+      const labelSpan = probeBtn.querySelector("span");
+      const nextBtnText = ns.probing ? wb.rttProbing || "Probing…" : wb.rttTestBtn || "Probe Now";
+      if (labelSpan && labelSpan.textContent !== nextBtnText) labelSpan.textContent = nextBtnText;
+    }
+  }
+}
+
+async function runActiveLinkProbe() {
+  if (state.netStats.probing) return;
+  state.netStats.probing = true;
+  patchNetworkStatusPill();
+  try {
+    let minMs = Infinity;
+    for (let i = 0; i < 2; i += 1) {
+      const res = await apiFetch(`/api/ui/ping?t=${Date.now()}_${i}`, { trackRtt: true });
+      if (res.ok && state.netStats.lastRttMs !== null) {
+        minMs = Math.min(minMs, state.netStats.lastRttMs);
+      }
+    }
+    if (Number.isFinite(minMs)) {
+      state.netStats.probeMinMs = minMs;
+    }
+  } catch {} finally {
+    state.netStats.probing = false;
+    patchNetworkStatusPill();
+  }
+}
+
 async function apiFetch(url, options = {}) {
-  const res = await fetch(url, {
-    credentials: "same-origin",
-    headers: {
-      ...(options.body ? { "Content-Type": "application/json" } : {}),
-      ...(options.headers || {}),
-    },
-    ...options,
-  });
+  const t0 = nowPerfMs();
+  let res;
+  try {
+    res = await fetch(url, {
+      credentials: "same-origin",
+      headers: {
+        ...(options.body ? { "Content-Type": "application/json" } : {}),
+        ...(options.headers || {}),
+      },
+      ...options,
+    });
+  } catch (err) {
+    if (err?.name !== "AbortError") {
+      recordNetworkFailure();
+    }
+    throw err;
+  }
+  const rttMs = nowPerfMs() - t0;
+  recordNetworkRtt(rttMs);
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && state.authenticated) {
     state.authenticated = false;
@@ -2091,9 +2356,35 @@ async function bootstrap() {
   render();
   if (state.rightPanelOpen) {
     void syncRightPanelForSession();
+  } else if (!isPhoneViewport()) {
+    const prewarmRightKit = () => { void ensureWorkspaceKit().catch(() => {}); };
+    if (typeof window.requestIdleCallback === "function") {
+      window.requestIdleCallback(prewarmRightKit, { timeout: 2500 });
+    } else {
+      setTimeout(prewarmRightKit, 1400);
+    }
   }
   if (!state.quotaData) {
-    void loadQuotaOverview({ refresh: false });
+    const loadQuotaIdle = () => { void loadQuotaOverview({ refresh: false }); };
+    if (typeof window.requestIdleCallback === "function") {
+      window.requestIdleCallback(loadQuotaIdle, { timeout: 2200 });
+    } else {
+      setTimeout(loadQuotaIdle, 1500);
+    }
+  }
+  scheduleInitialTopPrefetch();
+  if (document.documentElement.dataset.netWatchBound !== "1") {
+    document.documentElement.dataset.netWatchBound = "1";
+    window.addEventListener("online", () => {
+      state.netStats.online = true;
+      state.netStats.consecutiveFailures = 0;
+      patchNetworkStatusPill();
+      void runActiveLinkProbe();
+    });
+    window.addEventListener("offline", () => {
+      state.netStats.online = false;
+      patchNetworkStatusPill();
+    });
   }
   if (document.documentElement.dataset.pagehideBound !== "1") {
     document.documentElement.dataset.pagehideBound = "1";
@@ -2103,6 +2394,20 @@ async function bootstrap() {
     });
   }
   startSse();
+}
+
+function scheduleInitialTopPrefetch() {
+  clearTimeout(prefetchTimer);
+  prefetchTimer = setTimeout(async () => {
+    const visible = getFilteredSessions();
+    const candidates = visible
+      .filter((s) => s && s.id && s.id !== state.selectedId && !getDetailCache(s.id)?.session)
+      .slice(0, 2);
+    for (const item of candidates) {
+      if (state.selectedId && state.loadingDetailFor) break;
+      await prefetchSessionDetail(item.id);
+    }
+  }, 350);
 }
 
 function buildSessionListQueryParams({ offset = 0, limit = 0, projectOverride = "" } = {}) {
@@ -2491,10 +2796,27 @@ function scheduleDeferredListFlush(delayMs = 150) {
   }, delayMs);
 }
 
+function patchLoadingBarsOnly() {
+  const listBusy = Boolean(state.listLoading || state.listFetching || state.loadingMore || state.loadingProjectKey);
+  const sessPane = document.querySelector(".session-pane");
+  if (sessPane) {
+    sessPane.classList.toggle("is-top-loading", listBusy);
+  }
+  const detailBusy = Boolean(state.loadingDetailFor || state.loadingOlderFor || state.filesLoading || state.diffLoading);
+  const detailPane = document.getElementById("detail-pane-region");
+  if (detailPane) {
+    detailPane.classList.toggle("is-top-loading", detailBusy);
+  }
+}
+
 async function refreshSessionsSlice({ skipPatch = false, background = false } = {}) {
   const seq = ++listLoadSeq;
   const hasAny = state.sessions.length > 0;
   let skelTimer = null;
+  if (!background) {
+    state.listFetching = true;
+    patchLoadingBarsOnly();
+  }
   if (!hasAny) {
     skelTimer = setTimeout(() => {
       if (seq === listLoadSeq && state.sessions.length === 0) {
@@ -2508,6 +2830,7 @@ async function refreshSessionsSlice({ skipPatch = false, background = false } = 
     const res = await apiFetch(`/api/ui/sessions?${params.toString()}`);
     if (!res.ok || seq !== listLoadSeq) return;
     state.listLoading = false;
+    state.listFetching = false;
     const incoming = {
       sessions: res.data.sessions || [],
       projects: Array.isArray(res.data.projects) ? res.data.projects : null,
@@ -2529,7 +2852,11 @@ async function refreshSessionsSlice({ skipPatch = false, background = false } = 
     if (!skipPatch) patchSessionListOnly({ force: !background });
   } finally {
     clearTimeout(skelTimer);
-    state.listLoading = false;
+    if (seq === listLoadSeq) {
+      state.listLoading = false;
+      state.listFetching = false;
+      patchLoadingBarsOnly();
+    }
   }
 }
 
@@ -2598,6 +2925,28 @@ async function fetchSessionDetail(sessionId, opts = {}) {
   const limit = typeof opts === "object" && opts.limit > 0 ? opts.limit : DEFAULT_DETAIL_LIMIT;
   if (!sessionId) return { unchanged: false };
 
+  const inflightPrefetchPromise = !forceFresh ? inflightPrefetchPromises.get(sessionId) : null;
+  if (inflightPrefetchPromise) {
+    if (!silent && !getDetailCache(sessionId)?.session) {
+      state.loadingDetailFor = sessionId;
+      state.showDetailSkeleton = sessionId;
+      patchLoadingBarsOnly();
+    }
+    try {
+      const prefetchedSession = await inflightPrefetchPromise;
+      if (seq === detailLoadSeq && prefetchedSession && state.selectedId === sessionId) {
+        if (state.loadingDetailFor === sessionId) state.loadingDetailFor = "";
+        if (state.showDetailSkeleton === sessionId) state.showDetailSkeleton = "";
+        patchLoadingBarsOnly();
+        const prev = state.activeDetail?.id === sessionId ? state.activeDetail : null;
+        const merged = mergeDetailPreservingPrefix(prev, prefetchedSession);
+        putDetailCache(sessionId, { session: merged });
+        state.activeDetail = merged;
+        return { unchanged: false, session: merged };
+      }
+    } catch {}
+  }
+
   if (detailAbort) {
     try { detailAbort.abort(); } catch {}
   }
@@ -2614,15 +2963,24 @@ async function fetchSessionDetail(sessionId, opts = {}) {
 
   if (!silent && !cachedEntry?.session) {
     state.loadingDetailFor = sessionId;
-    detailSkeletonTimer = setTimeout(() => {
-      if (state.selectedId === sessionId && state.loadingDetailFor === sessionId && !ctl.signal.aborted) {
-        state.showDetailSkeleton = sessionId;
-        const tl = document.getElementById("timeline-region");
-        if (tl && state.activeDetail?.id === sessionId && !(state.activeDetail.timeline || []).length) {
-          tl.innerHTML = renderTimelineSkeletonMarkup();
-        }
+    if (isPhoneViewport() || isTabletViewport()) {
+      state.showDetailSkeleton = sessionId;
+      const tl = document.getElementById("timeline-region");
+      if (tl && state.activeDetail?.id === sessionId && !(state.activeDetail.timeline || []).length) {
+        tl.innerHTML = renderTimelineSkeletonMarkup();
       }
-    }, 80);
+    } else {
+      detailSkeletonTimer = setTimeout(() => {
+        if (state.selectedId === sessionId && state.loadingDetailFor === sessionId && !ctl.signal.aborted) {
+          state.showDetailSkeleton = sessionId;
+          const tl = document.getElementById("timeline-region");
+          if (tl && state.activeDetail?.id === sessionId && !(state.activeDetail.timeline || []).length) {
+            tl.innerHTML = renderTimelineSkeletonMarkup();
+          }
+        }
+      }, 80);
+    }
+    patchLoadingBarsOnly();
   }
 
   try {
@@ -2635,6 +2993,7 @@ async function fetchSessionDetail(sessionId, opts = {}) {
     clearTimeout(detailSkeletonTimer);
     if (state.loadingDetailFor === sessionId) state.loadingDetailFor = "";
     if (state.showDetailSkeleton === sessionId) state.showDetailSkeleton = "";
+    patchLoadingBarsOnly();
 
     if (detail.ok && detail.data?.unchanged) {
       return { unchanged: true };
@@ -2657,15 +3016,18 @@ async function fetchSessionDetail(sessionId, opts = {}) {
     clearTimeout(detailSkeletonTimer);
     if (state.loadingDetailFor === sessionId) state.loadingDetailFor = "";
     if (state.showDetailSkeleton === sessionId) state.showDetailSkeleton = "";
+    patchLoadingBarsOnly();
     if (err?.name === "AbortError") return { aborted: true };
     return { unchanged: false };
   }
 }
 
 async function prefetchSessionDetail(sessionId) {
-  if (!sessionId || getDetailCache(sessionId)?.session || inflightPrefetch.has(sessionId)) return;
+  if (!sessionId || getDetailCache(sessionId)?.session || inflightPrefetch.has(sessionId)) {
+    return getDetailCache(sessionId)?.session || null;
+  }
   const lastTry = prefetchCooldown.get(sessionId) || 0;
-  if (Date.now() - lastTry < 10_000) return;
+  if (Date.now() - lastTry < 10_000) return null;
   if (activePrefetchCtl && activePrefetchId !== sessionId) {
     try { activePrefetchCtl.abort(); } catch {}
   }
@@ -2674,20 +3036,29 @@ async function prefetchSessionDetail(sessionId) {
   activePrefetchId = sessionId;
   inflightPrefetch.add(sessionId);
   prefetchCooldown.set(sessionId, Date.now());
-  try {
-    const res = await apiFetch(`/api/ui/sessions?detail=${encodeURIComponent(sessionId)}&limit=${DEFAULT_DETAIL_LIMIT}`, {
-      signal: ctl.signal,
-    });
-    if (res.ok && res.data?.session && !getDetailCache(sessionId)?.session) {
-      putDetailCache(sessionId, { session: res.data.session });
+  const promise = (async () => {
+    try {
+      const res = await apiFetch(`/api/ui/sessions?detail=${encodeURIComponent(sessionId)}&limit=${DEFAULT_DETAIL_LIMIT}`, {
+        signal: ctl.signal,
+      });
+      if (res.ok && res.data?.session && !getDetailCache(sessionId)?.session) {
+        putDetailCache(sessionId, { session: res.data.session });
+        return res.data.session;
+      }
+      return res.ok ? res.data?.session || null : null;
+    } catch {
+      return null;
+    } finally {
+      inflightPrefetch.delete(sessionId);
+      inflightPrefetchPromises.delete(sessionId);
+      if (activePrefetchCtl === ctl) {
+        activePrefetchCtl = null;
+        activePrefetchId = "";
+      }
     }
-  } catch {} finally {
-    inflightPrefetch.delete(sessionId);
-    if (activePrefetchCtl === ctl) {
-      activePrefetchCtl = null;
-      activePrefetchId = "";
-    }
-  }
+  })();
+  inflightPrefetchPromises.set(sessionId, promise);
+  return promise;
 }
 
 async function loadOlderTurns(sessionId, { manual = false } = {}) {
@@ -2818,16 +3189,29 @@ async function fetchStepDetail(sessionId, stepId, { force = false } = {}) {
   patchLiveRegions({ forceTimeline: true });
 }
 
+function escapeAttrSelectorValue(val) {
+  const str = String(val || "");
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+    return CSS.escape(str);
+  }
+  return str.replace(/["\\]/g, "\\$&");
+}
+
 function patchDetailPaneOnly() {
   const detailPane = document.getElementById("detail-pane-region");
   if (!detailPane) {
     render();
     return;
   }
-  const shell = document.getElementById("cockpit-shell");
+  const shell = document.getElementById("cockpit-shell") || document.querySelector(".cockpit-shell");
   if (shell) {
-    shell.classList.toggle("mobile-detail", Boolean(state.mobileDetailOpen));
+    shell.classList.toggle("is-mobile-detail", Boolean(state.mobileDetailOpen));
     shell.classList.toggle("tablet-drawer-open", Boolean(state.tabletDrawerOpen));
+  }
+  const bodyEl = document.getElementById("cockpit-body") || document.querySelector(".cockpit-body");
+  if (bodyEl) {
+    bodyEl.classList.toggle("mobile-detail-open", Boolean(state.mobileDetailOpen));
+    bodyEl.classList.toggle("tablet-drawer-open", Boolean(state.tabletDrawerOpen));
   }
   const listEl = document.getElementById("session-list-region");
   if (listEl) {
@@ -2835,13 +3219,12 @@ function patchDetailPaneOnly() {
       if (item.dataset.id !== state.selectedId) item.classList.remove("is-selected");
     }
     if (state.selectedId) {
-      const targetBtn = Array.from(listEl.querySelectorAll(".session-item")).find(
-        (el) => el.dataset.id === state.selectedId
-      );
+      const targetBtn = listEl.querySelector(`.session-item[data-id="${escapeAttrSelectorValue(state.selectedId)}"]`);
       if (targetBtn) targetBtn.classList.add("is-selected");
     }
   }
   detailPane.innerHTML = renderDetailPaneMarkup();
+  patchLoadingBarsOnly();
   const timeline = document.getElementById("timeline-region");
   if (timeline) {
     let lastTop = timeline.scrollTop;
@@ -2884,6 +3267,10 @@ function patchDetailPaneOnly() {
 
 async function selectSessionById(id) {
   if (!id) return;
+  const listEl = document.getElementById("session-list-region");
+  if (listEl && !state.mobileDetailOpen) {
+    state.sessionListScrollTop = listEl.scrollTop || 0;
+  }
   if (state.selectedId && state.selectedId !== id) {
     captureAndPersistActiveTimelineAnchor();
     persistActiveRightWorkspaceState();
@@ -2897,10 +3284,10 @@ async function selectSessionById(id) {
   state.selectedId = id;
   state.tabletDrawerOpen = false;
   state.openCombo = "";
+  state.mobileTopMenuOpen = false;
+  state.rttPopoverOpen = false;
+  state.rttPopoverOrigin = "";
   state.mobileDetailOpen = true;
-  if (!state.quotaData && !state.quotaLoading) {
-    void loadQuotaOverview({ refresh: false });
-  }
   if (state.authenticated && sseSubscribedSessionId !== id) {
     startSse();
   }
@@ -2923,13 +3310,21 @@ async function selectSessionById(id) {
 
   state.stickyBottom = savedAnchor ? savedAnchor.stickyBottom !== false : true;
   const summaryMatch = state.sessions.find((s) => s.id === id);
-  if (summaryMatch) {
-    syncSessionUrl(summaryMatch);
-    if (!state.activeDetail || state.activeDetail.id !== id) {
-      state.activeDetail = { ...summaryMatch, timeline: [] };
-      patchDetailPaneOnly();
-    }
+  const optimisticSeed = summaryMatch || {
+    id,
+    engine: id.includes(":") ? id.split(":")[0] : "",
+    title: UI_COPY.session.untitled,
+    status: "ready",
+    canReply: Boolean(state.capabilities?.agents),
+  };
+  syncSessionUrl(optimisticSeed);
+  state.loadingDetailFor = id;
+  state.showDetailSkeleton = id;
+  if (!state.activeDetail || state.activeDetail.id !== id || (state.activeDetail.timeline || []).length === 0) {
+    state.activeDetail = { ...optimisticSeed, timeline: state.activeDetail?.id === id ? state.activeDetail.timeline || [] : [] };
   }
+  patchDetailPaneOnly();
+
   if (state.rightPanelOpen && summaryMatch) {
     void syncRightPanelForSession();
   }
@@ -3276,7 +3671,7 @@ async function confirmWorkspaceDelete() {
         (dp) => openPath === dp || openPath.startsWith(`${dp}/`) || openPath.startsWith(`${dp}\\`)
       );
       if (openWasDeleted) {
-        disposeWorkspaceMediaState(state.openFile);
+        wkDisposeMedia(state.openFile);
         state.openFile = null;
         state.openFileHighlight = null;
         state.fileEditing = false;
@@ -3317,6 +3712,7 @@ async function confirmWorkspaceDelete() {
 }
 
 async function loadMentionFiles(cwd, sub = "") {
+  void ensureWorkspaceKit().catch(() => {});
   const targetCwd = cwd || getActiveWorkspaceCwd();
   if (!targetCwd) {
     state.mentionCwd = "";
@@ -3556,13 +3952,13 @@ function syncCodeEditorDirtyCrumb() {
 let codeEditorHighlightTimer = 0;
 
 function applyCodeEditorHighlightNow(textarea) {
-  if (!textarea || !textarea.isConnected) return;
+  if (!textarea || !textarea.isConnected || !workspaceKitMod) return;
   const editorEl = textarea.closest(".wb-code-editor");
   if (!editorEl) return;
   const value = textarea.value;
   const filePath = state.openFile?.relPath || state.openFile?.name || state.openFile?.path || "";
-  const lang = editorEl.dataset.lang || resolveLanguageFromPath(filePath, value);
-  const next = renderEditorHighlightHtml(value, { lang, filePath });
+  const lang = editorEl.dataset.lang || workspaceKitMod.resolveLanguageFromPath(filePath, value);
+  const next = workspaceKitMod.renderEditorHighlightHtml(value, { lang, filePath });
 
   editorEl.classList.toggle("is-plain-fallback", next.degraded);
   editorEl.dataset.highlightMode = next.degraded ? "plain" : "syntax";
@@ -3582,28 +3978,28 @@ function applyCodeEditorHighlightNow(textarea) {
 }
 
 function syncCodeEditorPresentation(textarea, { immediate = false } = {}) {
-  if (!textarea) return;
+  if (!textarea || !workspaceKitMod) return;
   const editorEl = textarea.closest(".wb-code-editor");
   if (!editorEl) return;
-  const lineCount = countCodeLines(textarea.value);
+  const lineCount = workspaceKitMod.countCodeLines(textarea.value);
   const gutterEl = editorEl.querySelector(".wb-code-gutter");
   const prevLines = Number(gutterEl?.dataset.lineCount || 0);
   if (gutterEl && prevLines !== lineCount) {
     gutterEl.dataset.lineCount = String(lineCount);
-    gutterEl.textContent = buildLineNumbersText(lineCount);
-    editorEl.style.setProperty("--wb-gutter-digits", String(getGutterDigitWidth(lineCount)));
+    gutterEl.textContent = workspaceKitMod.buildLineNumbersText(lineCount);
+    editorEl.style.setProperty("--wb-gutter-digits", String(workspaceKitMod.getGutterDigitWidth(lineCount)));
   }
 
   if (codeEditorHighlightTimer) {
     clearTimeout(codeEditorHighlightTimer);
     codeEditorHighlightTimer = 0;
   }
-  if (!immediate && lineCount > EDITOR_HIGHLIGHT_DEBOUNCE_LINES) {
+  if (!immediate && lineCount > workspaceKitMod.EDITOR_HIGHLIGHT_DEBOUNCE_LINES) {
     syncCodeEditorScroll(textarea);
     codeEditorHighlightTimer = setTimeout(() => {
       codeEditorHighlightTimer = 0;
       applyCodeEditorHighlightNow(textarea);
-    }, EDITOR_HIGHLIGHT_DEBOUNCE_MS);
+    }, workspaceKitMod.EDITOR_HIGHLIGHT_DEBOUNCE_MS);
     return;
   }
   applyCodeEditorHighlightNow(textarea);
@@ -3621,7 +4017,7 @@ async function openWorkspaceFile(
   relPath = "",
   { line = 0, endLine = 0, openRightPanel = false, preferredMode = "", preserveScroll = false, silentOnError = false, startEditing = false } = {}
 ) {
-  disposeWorkspaceMediaState(state.openFile);
+  wkDisposeMedia(state.openFile);
   if (openRightPanel) {
     const wasOpen = state.rightPanelOpen;
     state.rightTab = "files";
@@ -3640,19 +4036,24 @@ async function openWorkspaceFile(
   state.fileEditing = false;
   state.fileDraft = "";
   patchRightPane();
+  patchLoadingBarsOnly();
 
   const params = new URLSearchParams({ path: String(filePath || "") });
   const activeCwd = getActiveWorkspaceCwd();
   if (activeCwd) params.set("cwd", activeCwd);
-  const res = await apiFetch(`/api/ui/workspace/file?${params.toString()}`);
+  const [res, wk] = await Promise.all([
+    apiFetch(`/api/ui/workspace/file?${params.toString()}`),
+    ensureWorkspaceKit(),
+  ]);
   state.filesLoading = false;
+  patchLoadingBarsOnly();
   const projKey = state.filesProjectKey || getActiveWorkspaceProjectContextKey();
   if (res.ok) {
-    const routeKind = resolvePreviewRouteKind(res.data.name || filePath, res.data);
+    const routeKind = wk.resolvePreviewRouteKind(res.data.name || filePath, res.data);
     const derivedRel = relPath || deriveRelativeWorkspacePath(res.data.path, activeCwd) || res.data.name;
-    const defaultMode = isVisualPreviewRouteKind(routeKind) ? "preview" : "source";
+    const defaultMode = wk.isVisualPreviewRouteKind(routeKind) ? "preview" : "source";
     state.fileViewMode =
-      preferredMode === "source" || (preferredMode === "preview" && isVisualPreviewRouteKind(routeKind))
+      preferredMode === "source" || (preferredMode === "preview" && wk.isVisualPreviewRouteKind(routeKind))
         ? preferredMode
         : defaultMode;
     state.openFileHighlight = line > 0 ? { line, endLine: endLine >= line ? endLine : line } : null;
@@ -3672,7 +4073,7 @@ async function openWorkspaceFile(
         ...(preserveScroll ? {} : { previewScrollTop: 0, previewScrollLeft: 0 }),
       });
     }
-    initWorkspaceMediaPreview(state.openFile, {
+    wk.initWorkspaceMediaPreview(state.openFile, {
       onUpdate: () => patchRightPane(),
     });
   } else {
@@ -4084,6 +4485,11 @@ function insertTextAtShellCursor(rawInsert) {
 
 async function syncRightPanelForSession({ force = false, reloadFiles = false } = {}) {
   if (!state.rightPanelOpen) return;
+  void ensureWorkspaceKit()
+    .then(() => {
+      if (state.rightPanelOpen) patchRightPane();
+    })
+    .catch(() => {});
   const cwd = getActiveWorkspaceCwd();
   const projKey = getActiveWorkspaceProjectContextKey();
   if (state.rightTab === "files") {
@@ -4116,7 +4522,7 @@ async function syncRightPanelForSession({ force = false, reloadFiles = false } =
       });
       return;
     }
-    disposeWorkspaceMediaState(state.openFile);
+    wkDisposeMedia(state.openFile);
     state.openFile = null;
     state.openFileHighlight = null;
     state.fileEditing = false;
@@ -4621,16 +5027,19 @@ function startSse() {
   try {
     sseSubscribedSessionId = state.selectedId || "";
     sseLastMessageAt = Date.now();
+    state.sseState = sseHadConnectedOnce ? "reconnecting" : "connecting";
     const src = new EventSource(buildSseStreamUrl(), { withCredentials: true });
     sseSource = src;
     src.onopen = () => {
       if (sseSource !== src) return;
       sseLastMessageAt = Date.now();
+      state.sseState = "open";
       const wasReconnect = sseHadConnectedOnce;
       sseHadConnectedOnce = true;
       sseReconnectAttempts = 0;
       clearTimeout(sseReconnectTimer);
       sseReconnectTimer = null;
+      patchNetworkStatusPill();
       scheduleAdaptiveBackupPoll();
       if (wasReconnect) {
         void syncVisibleCockpitState({ reason: "sse_reconnect" });
@@ -4640,6 +5049,8 @@ function startSse() {
       if (sseSource !== src) return;
       try { src.close(); } catch {}
       sseSource = null;
+      state.sseState = "reconnecting";
+      patchNetworkStatusPill();
       scheduleAdaptiveBackupPoll();
       scheduleSseReconnect();
     };
@@ -4700,6 +5111,7 @@ function stopSse() {
   clearInterval(sseWatchdogTimer);
   sseWatchdogTimer = null;
   sseSubscribedSessionId = "";
+  state.sseState = "idle";
   if (sseSource) {
     try { sseSource.close(); } catch {}
     sseSource = null;
@@ -5192,7 +5604,7 @@ function renderComboListMarkup(kind) {
           >
             <div class="combo-item-top">
               <span class="combo-item-name" style="display:inline-flex;align-items:center;gap:6px;">
-                <span style="color:${ent.kind === "dir" ? "var(--gold)" : "var(--muted)"};display:inline-flex;">${renderWorkspaceEntryIcon(ent, ICONS)}</span>
+                <span style="color:${ent.kind === "dir" ? "var(--gold)" : "var(--muted)"};display:inline-flex;">${wkEntryIcon(ent)}</span>
                 <span>${esc(ent.name)}</span>
               </span>
               <span class="combo-item-meta">${ent.kind === "dir" ? "/" : esc(formatBytes(ent.size))}</span>
@@ -5460,15 +5872,23 @@ function renderSessionListMarkup() {
         </div>
       `;
     }
-    const groups = anchorOrderedProjectGroups(filteredGroups);
+    const allGroups = anchorOrderedProjectGroups(filteredGroups);
+    const groupLimit = Math.max(20, Number(state.visibleProjectGroupLimit || 20));
+    const groups = allGroups.slice(0, groupLimit);
+    const sentinelNeeded = allGroups.length > groups.length;
 
-    return groups
+    const groupHtml = groups
       .map((g) => {
         const items = byGroup.get(g.key) || [];
-        const defaultOpen = items.length > 0 || g.runningCount > 0;
+        const defaultCap = g.isUngrouped ? 20 : 12;
+        const projCap = Math.max(defaultCap, Number(state.projectItemWindow?.get(g.key) || defaultCap));
+        const visibleItems = items.slice(0, projCap);
+        const defaultOpen = visibleItems.length > 0 || g.runningCount > 0;
         const isOpen = state.expandedProjects.has(g.key) ? Boolean(state.expandedProjects.get(g.key)) : defaultOpen;
         const label = g.isUngrouped ? wbCopy().ungroupedProject || "Other Sessions" : g.name || shortPath(g.path);
-        const remaining = hasSubFilter ? 0 : Math.max(0, g.totalCount - items.length);
+        const remaining = hasSubFilter
+          ? Math.max(0, items.length - visibleItems.length)
+          : Math.max(0, Math.max(g.totalCount || 0, items.length) - visibleItems.length);
         const isLoading = state.loadingProjectKey === g.key;
         const remTpl = (wbCopy().remainingCount || "{n} more").replace("{n}", String(remaining));
 
@@ -5503,7 +5923,7 @@ function renderSessionListMarkup() {
             ${
               isOpen
                 ? `<div class="project-section-body">
-                    ${items.map((s) => renderSessionItemMarkup(s, { inProjectGroup: !g.isUngrouped })).join("")}
+                    ${visibleItems.map((s) => renderSessionItemMarkup(s, { inProjectGroup: !g.isUngrouped })).join("")}
                     ${
                       remaining > 0 || isLoading
                         ? `<button
@@ -5522,6 +5942,9 @@ function renderSessionListMarkup() {
         `;
       })
       .join("");
+    return sentinelNeeded
+      ? `${groupHtml}<div id="session-list-sentinel" class="session-list-sentinel" aria-hidden="true"></div>`
+      : groupHtml;
   }
 
   const filtered = getFilteredSessions();
@@ -5533,11 +5956,14 @@ function renderSessionListMarkup() {
     `;
   }
 
+  const recentLimit = Math.max(40, Number(state.visibleRecentLimit || 40));
+  const visibleSlice = filtered.slice(0, recentLimit);
+  const windowTruncated = filtered.length > visibleSlice.length;
   const filteredTotal = state.stats?.filteredTotal ?? filtered.length;
-  const remaining = Math.max(0, filteredTotal - filtered.length);
+  const remaining = Math.max(0, filteredTotal - visibleSlice.length);
   const remTpl = (wbCopy().remainingCount || "{n} more").replace("{n}", String(remaining));
   const moreBtn =
-    state.hasMore || state.loadingMore
+    !windowTruncated && (state.hasMore || state.loadingMore)
       ? `<button type="button" class="session-more-btn" data-action="load-more-recent" ${state.loadingMore ? "disabled" : ""}>${esc(
           state.loadingMore
             ? wbCopy().loadingMore || "Loading..."
@@ -5546,8 +5972,12 @@ function renderSessionListMarkup() {
             : wbCopy().loadMore || "Show more"
         )}</button>`
       : "";
+  const sentinel =
+    windowTruncated || state.hasMore
+      ? `<div id="session-list-sentinel" class="session-list-sentinel" aria-hidden="true"></div>`
+      : "";
 
-  return filtered.map((s) => renderSessionItemMarkup(s, { inProjectGroup: false })).join("") + moreBtn;
+  return visibleSlice.map((s) => renderSessionItemMarkup(s, { inProjectGroup: false })).join("") + sentinel + moreBtn;
 }
 
 function renderProcessGroupMarkup(detailId, group, idx) {
@@ -5574,11 +6004,15 @@ function renderSingleTimelineItemMarkup(detailId, item, idx = 0) {
   if (item.kind === "user") {
     const rel = formatRelativeTime(item.time);
     const inboundHtml = renderInboundCollabMarkup(item.inboundCollab, { UI_COPY, ICONS, engineLabel });
+    const sendStatusHtml = item._optimistic
+      ? `<span class="turn-optimistic-badge">${esc(wbCopy().sendingStatus || "Sending…")}</span>`
+      : "";
     return `
-      <article class="turn-user${item.inboundCollab ? " has-inbound-collab" : ""}" data-turn-seq="${esc(item.seq ?? "")}">
+      <article class="turn-user${item.inboundCollab ? " has-inbound-collab" : ""}${item._optimistic ? " is-optimistic" : ""}" data-turn-seq="${esc(item.seq ?? "")}">
         ${inboundHtml}
         <div class="turn-user-bubble">${esc(item.text)}</div>
         <div class="turn-foot">
+          ${sendStatusHtml}
           ${rel ? `<span>${esc(rel)}</span>` : ""}
           <button type="button" class="msg-action-btn" data-action="copy-raw" data-copy="${esc(item.text)}">
             ${ICONS.copy}
@@ -6645,13 +7079,14 @@ function renderDetailHeaderInnerMarkup(detail) {
           <span>${esc(engineLabel(detail.engine))}</span>
           <span class="status-pill ${stClass}">
             <span class="status-dot"></span>
-            <span>${esc(statusLabel(detail.status))}</span>
+            <span>${esc(state.stopping && detail.id === state.activeDetail?.id ? wbCopy().stoppingShort || UI_COPY.session.stopping : statusLabel(detail.status))}</span>
           </span>
           ${detail.cwd ? `<span class="detail-sub-cwd" title="${esc(detail.cwd)}">${esc(shortPath(detail.cwd))}</span>` : ""}
         </div>
       </div>
     </div>
     <div class="detail-header-actions">
+      ${renderLinkRttPillMarkup("mobile-detail-rtt", "mobile-detail")}
       ${stopBtnHtml}
       ${rightBtnHtml}
       ${
@@ -6665,9 +7100,11 @@ function renderDetailHeaderInnerMarkup(detail) {
 
 function renderDetailPaneMarkup() {
   const detail = state.activeDetail;
+  const topProgressHtml = '<div class="lmcp-top-progress" aria-hidden="true"></div>';
   if (!detail) {
     const emptyHeaderHtml = renderDetailHeaderInnerMarkup(null);
     return `
+      ${topProgressHtml}
       <div class="detail-header" id="detail-header-region" data-header-sig="${esc(hashTextFnv1a(emptyHeaderHtml))}">
         ${emptyHeaderHtml}
       </div>
@@ -6767,6 +7204,7 @@ function renderDetailPaneMarkup() {
   const headerHtml = renderDetailHeaderInnerMarkup(detail);
 
   return `
+    ${topProgressHtml}
     <div class="detail-header" id="detail-header-region" data-header-sig="${esc(hashTextFnv1a(headerHtml))}">
       ${headerHtml}
     </div>
@@ -6787,8 +7225,10 @@ function renderDetailPaneMarkup() {
 }
 
 function renderDelimitedTableMarkup(text, fileName, wb) {
-  const delimiter = resolveCsvDelimiter(fileName);
-  const parsed = parseDelimitedTable(text, delimiter);
+  const wk = workspaceKitMod;
+  if (!wk) return renderRightListSkeletonMarkup(4);
+  const delimiter = wk.resolveCsvDelimiter(fileName);
+  const parsed = wk.parseDelimitedTable(text, delimiter);
   if (!parsed.rows.length || parsed.colCount === 0) {
     return `<div class="empty-state"><div class="empty-hint">${esc(wb.csvEmpty || "Table is empty")}</div></div>`;
   }
@@ -6830,20 +7270,29 @@ function renderDelimitedTableMarkup(text, fileName, wb) {
 
 function renderRightFilesMarkup() {
   const wb = wbCopy();
+  const wk = workspaceKitMod;
   if (state.openFile) {
+    if (!wk) {
+      void ensureWorkspaceKit()
+        .then(() => {
+          if (state.rightPanelOpen) patchRightPane();
+        })
+        .catch(() => {});
+      return renderRightListSkeletonMarkup(6);
+    }
     const f = state.openFile;
     const canEdit = f.kind === "text" && f.editable;
     const isDirty = state.fileEditing && state.fileDraft !== String(f.content || "");
     const isMediaView = f.kind === "image" || f.kind === "video" || f.kind === "audio";
-    const routeKind = resolvePreviewRouteKind(f.relPath || f.name || f.path, f);
-    const visualCapable = f.kind === "text" && isVisualPreviewRouteKind(routeKind);
+    const routeKind = wk.resolvePreviewRouteKind(f.relPath || f.name || f.path, f);
+    const visualCapable = f.kind === "text" && wk.isVisualPreviewRouteKind(routeKind);
     const activeMode = !state.fileEditing && visualCapable && state.fileViewMode === "preview" ? "preview" : "source";
     let bodyHtml = "";
     if (f.kind === "text") {
       if (state.fileEditing) {
         const filePath = f.relPath || f.name || f.path;
-        const lang = resolveLanguageFromPath(filePath, state.fileDraft);
-        bodyHtml = renderCodeEditorMarkup(state.fileDraft, {
+        const lang = wk.resolveLanguageFromPath(filePath, state.fileDraft);
+        bodyHtml = wk.renderCodeEditorMarkup(state.fileDraft, {
           lang,
           filePath,
         }).markup;
@@ -6873,8 +7322,8 @@ function renderRightFilesMarkup() {
       } else {
         const text = String(f.content || "");
         const filePath = f.relPath || f.name || f.path;
-        const lang = resolveLanguageFromPath(filePath, text);
-        bodyHtml = renderCodePreviewMarkup(text, {
+        const lang = wk.resolveLanguageFromPath(filePath, text);
+        bodyHtml = wk.renderCodePreviewMarkup(text, {
           lang,
           filePath,
           highlightLine: state.openFileHighlight?.line || 0,
@@ -6882,7 +7331,7 @@ function renderRightFilesMarkup() {
         }).markup;
       }
     } else if (isMediaView) {
-      bodyHtml = renderWorkspaceMediaBody(f, { wb, icons: ICONS, formatBytes });
+      bodyHtml = wk.renderWorkspaceMediaBody(f, { wb, icons: ICONS, formatBytes });
     } else {
       const hint =
         f.reason === "unsupported_media"
@@ -6909,7 +7358,7 @@ function renderRightFilesMarkup() {
     }
 
     const modeSwitchHtml =
-      visualCapable && !state.fileEditing && supportsSourceEditingToggle(routeKind)
+      visualCapable && !state.fileEditing && wk.supportsSourceEditingToggle(routeKind)
         ? `
           <div class="wb-mode-seg" role="group">
             <button type="button" class="wb-mode-btn${activeMode === "preview" ? " is-active" : ""}" data-action="file-set-mode" data-mode="preview">${esc(wb.modePreview || "Preview")}</button>
@@ -7065,7 +7514,7 @@ function renderRightFilesMarkup() {
                         ? `<span class="wb-file-check" aria-hidden="true">${isSelected ? ICONS.check : ""}</span>`
                         : ""
                     }
-                    <span style="color:${ent.kind === "dir" ? "var(--gold)" : ent.mediaKind ? "var(--gold)" : "var(--muted)"};display:inline-flex;">${renderWorkspaceEntryIcon(ent, ICONS)}</span>
+                    <span style="color:${ent.kind === "dir" ? "var(--gold)" : ent.mediaKind ? "var(--gold)" : "var(--muted)"};display:inline-flex;">${wkEntryIcon(ent)}</span>
                     <span class="wb-file-name">${esc(ent.name)}</span>
                   </span>
                   <span class="wb-file-meta">${ent.kind === "dir" ? "/" : esc(formatBytes(ent.size))}</span>
@@ -7511,8 +7960,8 @@ function bindRightPanePostRender() {
   if (editorInput) {
     const editorEl = editorInput.closest(".wb-code-editor");
     const gutterEl = editorEl?.querySelector(".wb-code-gutter");
-    if (gutterEl && !gutterEl.dataset.lineCount) {
-      gutterEl.dataset.lineCount = String(countCodeLines(editorInput.value));
+    if (gutterEl && !gutterEl.dataset.lineCount && workspaceKitMod) {
+      gutterEl.dataset.lineCount = String(workspaceKitMod.countCodeLines(editorInput.value));
     }
     if (editorInput.dataset.editorBound !== "1") {
       editorInput.dataset.editorBound = "1";
@@ -7902,6 +8351,7 @@ function patchSessionListOnly({ force = false } = {}) {
       listEl.innerHTML = nextHtml;
       listEl.dataset.listSig = nextSig;
       listEl.scrollTop = prevTop;
+      bindSessionListSentinelObserver(listEl);
     }
   }
   if (countEl) {
@@ -9181,8 +9631,12 @@ function render() {
     .filter(Boolean)
     .join(" ");
 
+  const wb = wbCopy();
+  const activeFilterCount =
+    state.engineFilters.length + state.projectFilters.length + (state.batchMode ? 1 : 0) + (state.hiddenSessionIds.size > 0 ? 1 : 0);
+
   root.innerHTML = `
-    <div class="cockpit-shell${state.mobileDetailOpen ? " is-mobile-detail" : ""}">
+    <div id="cockpit-shell" class="cockpit-shell${state.mobileDetailOpen ? " is-mobile-detail" : ""}">
       <header class="topbar">
         <div class="brand-group">
           <button
@@ -9216,8 +9670,10 @@ function render() {
             ].filter(Boolean);
             return `<a class="brand-code" href="${esc(info?.releaseUrl || "https://github.com/ssesweb/local-mcp/releases/latest")}" target="_blank" rel="noopener noreferrer" title="${esc(tipParts.join("\n"))}" style="color:var(--gold,#dfb053);text-decoration:none;">· v${esc(info?.latestVersion || "")} (${esc(stLabel)})</a>`;
           })()}
+          ${renderLinkRttPillMarkup("desktop-only-rtt", "desktop")}
         </div>
         <div class="topbar-actions">
+          ${renderLinkRttPillMarkup("mobile-only-rtt", "mobile-list")}
           ${
             state.capabilities?.agents
               ? `<button type="button" class="btn btn-gold" data-action="open-create">
@@ -9227,29 +9683,60 @@ function render() {
                 </button>`
               : ""
           }
-          <button type="button" class="btn btn-icon-mobile" data-action="open-quota" title="${esc(UI_COPY.session.quotaBtn || "Quota")}" aria-label="${esc(UI_COPY.session.quotaBtn || "Quota")}">
+          <button type="button" class="btn btn-icon-mobile desktop-topbar-action" data-action="open-quota" title="${esc(UI_COPY.session.quotaBtn || "Quota")}" aria-label="${esc(UI_COPY.session.quotaBtn || "Quota")}">
             ${ICONS.gauge}
             <span class="btn-label-desktop">${esc(UI_COPY.session.quotaBtn || "Quota")}</span>
           </button>
-          <button type="button" class="btn btn-icon-mobile" data-action="open-perms" title="${esc(UI_COPY.nav.permissions)}" aria-label="${esc(UI_COPY.nav.permissions)}">
+          <button type="button" class="btn btn-icon-mobile desktop-topbar-action" data-action="open-perms" title="${esc(UI_COPY.nav.permissions)}" aria-label="${esc(UI_COPY.nav.permissions)}">
             ${ICONS.shield}
             <span class="btn-label-desktop">${esc(UI_COPY.nav.permissions)}</span>
           </button>
           ${renderThemeToggleButton({ variant: "topbar" })}
           ${
             state.connectionMode !== "local"
-              ? `<button type="button" class="btn btn-icon-mobile edge-action-btn" data-action="logout" title="${esc(UI_COPY.auth.logout)}" aria-label="${esc(UI_COPY.auth.logout)}">
+              ? `<button type="button" class="btn btn-icon-mobile edge-action-btn desktop-topbar-action" data-action="logout" title="${esc(UI_COPY.auth.logout)}" aria-label="${esc(UI_COPY.auth.logout)}">
                   ${ICONS.logout}
                   <span class="btn-label-desktop">${esc(UI_COPY.auth.logout)}</span>
                 </button>`
               : ""
           }
+          <div class="topbar-menu-wrap" data-combo-root="topbar-more">
+            <button
+              type="button"
+              class="btn btn-icon topbar-more-btn${state.mobileTopMenuOpen ? " is-open" : ""}"
+              data-action="toggle-topbar-menu"
+              title="${esc(wb.moreMenuLabel || "More")}"
+              aria-label="${esc(wb.moreMenuLabel || "More")}"
+              aria-expanded="${state.mobileTopMenuOpen ? "true" : "false"}"
+            >${ICONS.moreHorizontal}</button>
+            ${
+              state.mobileTopMenuOpen
+                ? `<div class="combo-popover topbar-more-popover" role="menu">
+                    <button type="button" class="topbar-more-item" data-action="open-quota">
+                      <span class="topbar-more-item-main">${ICONS.gauge}<span>${esc(UI_COPY.session.quotaBtn || "Quota")}</span></span>
+                    </button>
+                    <button type="button" class="topbar-more-item" data-action="open-perms">
+                      <span class="topbar-more-item-main">${ICONS.shield}<span>${esc(UI_COPY.nav.permissions)}</span></span>
+                    </button>
+                    ${renderThemeToggleButton({ variant: "menu" })}
+                    ${
+                      state.connectionMode !== "local"
+                        ? `<button type="button" class="topbar-more-item is-danger" data-action="logout">
+                            <span class="topbar-more-item-main">${ICONS.logout}<span>${esc(UI_COPY.auth.logout)}</span></span>
+                          </button>`
+                        : ""
+                    }
+                  </div>`
+                : ""
+            }
+          </div>
         </div>
       </header>
 
-      <div class="${bodyClasses}" style="--left-w:${getEffectivePaneWidths().left}px;--right-w:${getEffectivePaneWidths().right}px;">
+      <div id="cockpit-body" class="${bodyClasses}" style="--left-w:${getEffectivePaneWidths().left}px;--right-w:${getEffectivePaneWidths().right}px;">
         <div class="drawer-backdrop" data-action="close-drawers"></div>
-        <aside class="session-pane">
+        <aside class="session-pane${state.listLoading || state.listFetching || state.loadingMore || state.loadingProjectKey ? " is-top-loading" : ""}">
+          <div class="lmcp-top-progress" aria-hidden="true"></div>
           <div class="pane-kicker hg-hatch">
             <span class="pane-kicker-tag">[ ${esc(UI_COPY.nav.sessionsTag)} ]</span>
             <div class="pane-kicker-right">
@@ -9264,42 +9751,71 @@ function render() {
               >${state.listRefreshPaused ? ICONS.play : ICONS.pause}</button>
               <button
                 type="button"
-                class="pane-kicker-btn${state.batchMode ? " is-active" : ""}"
+                class="pane-kicker-btn desktop-only-batch-btn${state.batchMode ? " is-active" : ""}"
                 data-action="toggle-batch-mode"
               >${esc(state.batchMode ? UI_COPY.session.batchDone || "Done" : UI_COPY.session.batchSelect || "Select")}</button>
             </div>
           </div>
           <div class="filter-bar">
-            <div class="search-box">
-              <span class="search-icon">${ICONS.search}</span>
-              <input
-                type="search"
-                id="session-search-input"
-                class="search-input"
-                value="${esc(state.searchQuery)}"
-                placeholder="${esc(UI_COPY.nav.searchPlaceholder)}"
-                autocomplete="off"
-              />
+            <div class="search-filter-row">
+              <div class="search-box">
+                <span class="search-icon">${ICONS.search}</span>
+                <input
+                  type="search"
+                  id="session-search-input"
+                  class="search-input"
+                  value="${esc(state.searchQuery)}"
+                  placeholder="${esc(UI_COPY.nav.searchPlaceholder)}"
+                  autocomplete="off"
+                />
+                <button
+                  type="button"
+                  id="session-search-clear"
+                  class="search-clear"
+                  data-action="clear-search"
+                  aria-label="${esc(UI_COPY.nav.clearSearch)}"
+                  ${state.searchQuery ? "" : "hidden"}
+                >${ICONS.close}</button>
+              </div>
               <button
                 type="button"
-                id="session-search-clear"
-                class="search-clear"
-                data-action="clear-search"
-                aria-label="${esc(UI_COPY.nav.clearSearch)}"
-                ${state.searchQuery ? "" : "hidden"}
-              >${ICONS.close}</button>
+                class="btn mobile-filter-toggle-btn${state.mobileFilterExpanded || activeFilterCount > 0 ? " is-active" : ""}"
+                data-action="toggle-mobile-filters"
+                title="${esc(wb.filterToggleLabel || "Filters")}"
+                aria-expanded="${state.mobileFilterExpanded ? "true" : "false"}"
+              >
+                ${ICONS.sliders}
+                ${activeFilterCount > 0 ? `<span class="mobile-filter-badge">${activeFilterCount}</span>` : ""}
+              </button>
             </div>
-            <div id="filter-combos-region">
-              ${renderFilterCombosMarkup()}
+            <div class="mobile-filter-drawer${state.mobileFilterExpanded ? " is-open" : ""}" id="mobile-filter-drawer">
+              <div id="filter-combos-region">
+                ${renderFilterCombosMarkup()}
+              </div>
+              <div class="mobile-filter-drawer-actions">
+                <button
+                  type="button"
+                  class="pane-kicker-btn${state.batchMode ? " is-active" : ""}"
+                  data-action="toggle-batch-mode"
+                >${esc(state.batchMode ? UI_COPY.session.batchDone || "Done" : UI_COPY.session.batchSelect || "Select")}</button>
+                ${
+                  state.hiddenSessionIds.size > 0
+                    ? `<button type="button" class="btn btn-ghost restore-hidden-btn" data-action="batch-unhide-all">${esc(
+                        (UI_COPY.session.batchUnhideAll || "Restore ({count})").replace("{count}", String(state.hiddenSessionIds.size))
+                      )}</button>`
+                    : ""
+                }
+              </div>
             </div>
             <div class="filter-subrow">
               <label class="toggle-filter">
                 <input type="checkbox" id="running-only-toggle" ${state.runningOnly ? "checked" : ""} />
-                <span>${esc(UI_COPY.nav.runningOnly)}</span>
+                <span class="toggle-filter-label-desktop">${esc(UI_COPY.nav.runningOnly)}</span>
+                <span class="toggle-filter-label-mobile">${esc(wb.runningShort || UI_COPY.nav.runningOnly)}</span>
               </label>
               ${
                 state.hiddenSessionIds.size > 0
-                  ? `<button type="button" class="btn btn-ghost restore-hidden-btn" data-action="batch-unhide-all">${esc(
+                  ? `<button type="button" class="btn btn-ghost restore-hidden-btn desktop-only-restore-btn" data-action="batch-unhide-all">${esc(
                       (UI_COPY.session.batchUnhideAll || "Restore ({count})").replace("{count}", String(state.hiddenSessionIds.size))
                     )}</button>`
                   : ""
@@ -9328,7 +9844,7 @@ function render() {
 
         <div class="pane-resizer pane-resizer-left" data-resizer="left" role="separator" aria-orientation="vertical"></div>
 
-        <main class="detail-pane hg-stage" id="detail-pane-region">
+        <main class="detail-pane hg-stage${state.loadingDetailFor || state.loadingOlderFor || state.filesLoading || state.diffLoading ? " is-top-loading" : ""}" id="detail-pane-region">
           ${renderDetailPaneMarkup()}
         </main>
 
@@ -9379,22 +9895,79 @@ function render() {
   const sessListEl = document.getElementById("session-list-region");
   if (sessListEl && !sessListEl.dataset.scrollBound) {
     sessListEl.dataset.scrollBound = "1";
+    let pointerPrefetchState = null;
+    sessListEl.addEventListener(
+      "pointerdown",
+      (ev) => {
+        if (state.batchMode) return;
+        const target = ev.target instanceof Element ? ev.target : null;
+        if (!target || target.closest(".session-inline-action-btn, input, .session-rename-box")) return;
+        const rowBtn = target.closest('.session-item[data-action="select-session"]');
+        const sid = rowBtn?.dataset?.id || "";
+        if (!sid || sid === state.selectedId || getDetailCache(sid)?.session) return;
+        const startX = ev.clientX || 0;
+        const startY = ev.clientY || 0;
+        const timer = setTimeout(() => {
+          if (pointerPrefetchState && pointerPrefetchState.id === sid) {
+            void prefetchSessionDetail(sid);
+          }
+        }, 20);
+        pointerPrefetchState = { id: sid, startX, startY, timer };
+      },
+      { passive: true }
+    );
+    sessListEl.addEventListener(
+      "pointermove",
+      (ev) => {
+        if (!pointerPrefetchState) return;
+        const dx = Math.abs((ev.clientX || 0) - pointerPrefetchState.startX);
+        const dy = Math.abs((ev.clientY || 0) - pointerPrefetchState.startY);
+        if (dx > 10 || dy > 10) {
+          clearTimeout(pointerPrefetchState.timer);
+          pointerPrefetchState = null;
+        }
+      },
+      { passive: true }
+    );
+    const clearTouchPrefetch = () => {
+      if (!pointerPrefetchState) return;
+      clearTimeout(pointerPrefetchState.timer);
+      pointerPrefetchState = null;
+    };
+    sessListEl.addEventListener("pointerup", clearTouchPrefetch, { passive: true });
+    sessListEl.addEventListener("pointercancel", clearTouchPrefetch, { passive: true });
+
+    let lastListScrollTop = sessListEl.scrollTop || 0;
     sessListEl.addEventListener(
       "scroll",
       () => {
+        const curTop = sessListEl.scrollTop;
+        state.sessionListScrollTop = curTop;
         state.listScrollFrozenUntil = Date.now() + 1200;
         scheduleDeferredListFlush(1250);
-        const useProjMode =
-          state.sessionView === "projects" && isAllProjectsSelected() && !state.searchQuery.trim();
-        if (useProjMode || !state.hasMore || state.loadingMore) return;
-        const remainPx = sessListEl.scrollHeight - sessListEl.scrollTop - sessListEl.clientHeight;
-        if (remainPx < 140) {
-          void loadMoreRecentSessions();
+        if (state.mobileFilterExpanded && curTop > lastListScrollTop + 28 && curTop > 60 && !state.openCombo) {
+          state.mobileFilterExpanded = false;
+          const drawer = document.getElementById("mobile-filter-drawer");
+          if (drawer) drawer.classList.remove("is-open");
+          const togBtn = document.querySelector('[data-action="toggle-mobile-filters"]');
+          if (togBtn) {
+            togBtn.setAttribute("aria-expanded", "false");
+            if (activeFilterCount === 0) togBtn.classList.remove("is-active");
+          }
+        }
+        lastListScrollTop = curTop;
+        const remainPx = sessListEl.scrollHeight - curTop - sessListEl.clientHeight;
+        if (remainPx < 180) {
+          advanceSessionListWindow(sessListEl);
         }
       },
       { passive: true }
     );
   }
+  if (sessListEl && !state.mobileDetailOpen && state.sessionListScrollTop > 0 && sessListEl.scrollTop === 0) {
+    sessListEl.scrollTop = state.sessionListScrollTop;
+  }
+  bindSessionListSentinelObserver(sessListEl);
   const tl = document.getElementById("timeline-region");
   if (state.stickyBottom) {
     scrollTimelineToBottom({ persist: false });
@@ -9416,6 +9989,47 @@ function render() {
     positionComposerPopovers();
   }
   renderToasts();
+}
+
+function advanceSessionListWindow(sessListEl) {
+  const useProjMode = state.sessionView === "projects" && isAllProjectsSelected() && !state.searchQuery.trim();
+  if (useProjMode) {
+    const totalGroups = Array.isArray(state.stats?.projectGroups) ? state.stats.projectGroups.length : 0;
+    if (state.visibleProjectGroupLimit < totalGroups) {
+      state.visibleProjectGroupLimit += 20;
+      patchSessionListOnly({ force: true });
+      bindSessionListSentinelObserver(sessListEl);
+    }
+    return;
+  }
+  const filteredLen = getFilteredSessions().length;
+  if (state.visibleRecentLimit < filteredLen) {
+    state.visibleRecentLimit += 40;
+    patchSessionListOnly({ force: true });
+    bindSessionListSentinelObserver(sessListEl);
+    return;
+  }
+  if (state.hasMore && !state.loadingMore) {
+    void loadMoreRecentSessions();
+  }
+}
+
+function bindSessionListSentinelObserver(sessListEl) {
+  if (listSentinelObserver) {
+    try { listSentinelObserver.disconnect(); } catch {}
+    listSentinelObserver = null;
+  }
+  const sentinel = document.getElementById("session-list-sentinel");
+  if (!sessListEl || !sentinel || typeof IntersectionObserver !== "function") return;
+  listSentinelObserver = new IntersectionObserver(
+    (entries) => {
+      if (entries.some((ent) => ent.isIntersecting)) {
+        advanceSessionListWindow(sessListEl);
+      }
+    },
+    { root: sessListEl, rootMargin: "160px 0px" }
+  );
+  listSentinelObserver.observe(sentinel);
 }
 
 function dismissOpenComboInPlace() {
@@ -9519,6 +10133,21 @@ document.addEventListener("click", async (e) => {
     state.ringPopoverPinned = false;
     patchRingWrapOnly();
   }
+  if (state.mobileTopMenuOpen && !clickTarget?.closest('[data-combo-root="topbar-more"]')) {
+    state.mobileTopMenuOpen = false;
+    const menuEl = document.querySelector(".topbar-more-popover");
+    if (menuEl) menuEl.remove();
+    const menuBtn = document.querySelector('[data-action="toggle-topbar-menu"]');
+    if (menuBtn) {
+      menuBtn.classList.remove("is-open");
+      menuBtn.setAttribute("aria-expanded", "false");
+    }
+  }
+  if (state.rttPopoverOpen && !clickTarget?.closest(".rtt-wrap")) {
+    state.rttPopoverOpen = false;
+    state.rttPopoverOrigin = "";
+    for (const pop of document.querySelectorAll("#rtt-popover")) pop.remove();
+  }
   const stopProp = e.target.closest("[data-stop-prop]");
   const actionEl = e.target.closest("[data-action]");
   if (!actionEl) return;
@@ -9532,6 +10161,57 @@ document.addEventListener("click", async (e) => {
   }
 
   const action = actionEl.dataset.action;
+
+  if (state.mobileTopMenuOpen && action !== "toggle-topbar-menu") {
+    state.mobileTopMenuOpen = false;
+  }
+  if (state.rttPopoverOpen && action !== "toggle-rtt-popover" && action !== "probe-link-rtt") {
+    state.rttPopoverOpen = false;
+    state.rttPopoverOrigin = "";
+  }
+
+  if (action === "toggle-topbar-menu") {
+    state.mobileTopMenuOpen = !state.mobileTopMenuOpen;
+    render();
+    return;
+  }
+
+  if (action === "toggle-rtt-popover") {
+    const wrap = actionEl.closest("[data-rtt-origin]");
+    const originKey = wrap?.dataset?.rttOrigin || "desktop";
+    if (state.rttPopoverOpen && state.rttPopoverOrigin === originKey) {
+      state.rttPopoverOpen = false;
+      state.rttPopoverOrigin = "";
+    } else {
+      state.rttPopoverOpen = true;
+      state.rttPopoverOrigin = originKey;
+    }
+    render();
+    if (state.rttPopoverOpen && !state.netStats.probing && Date.now() - Number(state.netStats.lastMeasuredAt || 0) > 4000) {
+      void runActiveLinkProbe();
+    }
+    return;
+  }
+
+  if (action === "probe-link-rtt") {
+    await runActiveLinkProbe();
+    return;
+  }
+
+  if (action === "toggle-mobile-filters") {
+    state.mobileFilterExpanded = !state.mobileFilterExpanded;
+    const drawer = document.getElementById("mobile-filter-drawer");
+    if (drawer) {
+      drawer.classList.toggle("is-open", Boolean(state.mobileFilterExpanded));
+      actionEl.setAttribute("aria-expanded", state.mobileFilterExpanded ? "true" : "false");
+      const hasAny =
+        state.engineFilters.length + state.projectFilters.length + (state.batchMode ? 1 : 0) + (state.hiddenSessionIds.size > 0 ? 1 : 0) > 0;
+      actionEl.classList.toggle("is-active", Boolean(state.mobileFilterExpanded || hasAny));
+    } else {
+      render();
+    }
+    return;
+  }
 
   if (action === "toggle-theme") {
     applyTheme(nextThemeMode(state.theme));
@@ -9943,10 +10623,23 @@ document.addEventListener("click", async (e) => {
     const nextView = actionEl.dataset.view === "recent" ? "recent" : "projects";
     if (state.sessionView !== nextView) {
       state.sessionView = nextView;
+      state.visibleRecentLimit = 40;
+      state.visibleProjectGroupLimit = 20;
+      state.projectItemWindow.clear();
       localStorage.setItem("lmcp_ui_session_view", nextView);
       resetProjectOrderAnchor();
-      await refreshSessionsSlice();
-      render();
+      for (const b of document.querySelectorAll('[data-action="set-session-view"]')) {
+        b.classList.toggle("is-active", b.dataset.view === nextView);
+      }
+      if (!patchSessionListOnly({ force: true })) {
+        render();
+      } else {
+        bindSessionListSentinelObserver(document.getElementById("session-list-region"));
+      }
+      void refreshSessionsSlice().then(() => {
+        patchSessionListOnly({ force: true });
+        bindSessionListSentinelObserver(document.getElementById("session-list-region"));
+      });
     }
     return;
   }
@@ -9970,7 +10663,17 @@ document.addEventListener("click", async (e) => {
 
   if (action === "load-more-project") {
     const key = actionEl.dataset.projectKey || "";
-    if (key) await loadMoreProjectSessions(key, 15);
+    if (!key) return;
+    const grp = state.stats?.projectGroups?.find((g) => g.key === key);
+    const defaultCap = grp?.isUngrouped ? 20 : 12;
+    const curCap = Math.max(defaultCap, Number(state.projectItemWindow.get(key) || defaultCap));
+    const loadedInProj = state.sessions.filter((s) => (s.projectKey || "__ungrouped__") === key).length;
+    state.projectItemWindow.set(key, curCap + 20);
+    if (loadedInProj > curCap) {
+      patchSessionListOnly({ force: true });
+    } else {
+      await loadMoreProjectSessions(key, 15);
+    }
     return;
   }
 
@@ -10345,7 +11048,7 @@ document.addEventListener("click", async (e) => {
   }
 
   if (action === "files-back-list") {
-    disposeWorkspaceMediaState(state.openFile);
+    wkDisposeMedia(state.openFile);
     state.openFile = null;
     state.openFileHighlight = null;
     state.pendingRightScroll = null;
@@ -10371,7 +11074,8 @@ document.addEventListener("click", async (e) => {
   }
 
   if (action === "file-toggle-raw") {
-    toggleImagePreviewChannel(state.openFile, {
+    const wk = await ensureWorkspaceKit();
+    wk.toggleImagePreviewChannel(state.openFile, {
       onUpdate: () => patchRightPane(),
     });
     return;
@@ -10627,6 +11331,12 @@ document.addEventListener("click", async (e) => {
 
   if (action === "back-list") {
     state.mobileDetailOpen = false;
+    state.loadingDetailFor = "";
+    state.showDetailSkeleton = "";
+    clearTimeout(detailSkeletonTimer);
+    if (detailAbort) {
+      try { detailAbort.abort(); } catch {}
+    }
     const basePath = buildChatBasePath();
     if (window.history.state?.lmcpFromList) {
       try { window.history.back(); } catch {}
@@ -10634,6 +11344,10 @@ document.addEventListener("click", async (e) => {
       try { window.history.replaceState({ lmcpList: true }, "", basePath); } catch {}
     }
     render();
+    const listEl = document.getElementById("session-list-region");
+    if (listEl && state.sessionListScrollTop > 0) {
+      listEl.scrollTop = state.sessionListScrollTop;
+    }
     return;
   }
 
@@ -10909,9 +11623,14 @@ document.addEventListener("change", async (e) => {
     e.target.value = "";
   } else if (e.target.id === "running-only-toggle") {
     state.runningOnly = Boolean(e.target.checked);
+    state.visibleRecentLimit = 40;
+    state.visibleProjectGroupLimit = 20;
     resetProjectOrderAnchor();
-    await refreshSessionsSlice();
     render();
+    void refreshSessionsSlice().then(() => {
+      patchSessionListOnly({ force: true });
+      bindSessionListSentinelObserver(document.getElementById("session-list-region"));
+    });
   } else if (e.target.id === "create-engine") {
     state.createEngine = e.target.value;
   } else if (e.target.id === "create-cwd") {
@@ -11004,10 +11723,12 @@ document.addEventListener("keydown", (e) => {
       void saveOpenWorkspaceFile();
       return;
     }
+    const wk = workspaceKitMod;
+    if (!wk) return;
     if (e.key === "Tab" && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
       const ta = e.target;
-      const res = applyEditorShiftTabOutdent(ta.value, ta.selectionStart, ta.selectionEnd);
+      const res = wk.applyEditorShiftTabOutdent(ta.value, ta.selectionStart, ta.selectionEnd);
       if (res.value !== ta.value || res.selectionStart !== ta.selectionStart || res.selectionEnd !== ta.selectionEnd) {
         ta.value = res.value;
         ta.selectionStart = res.selectionStart;
@@ -11021,7 +11742,7 @@ document.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
       const ta = e.target;
-      const res = applyEditorEnterIndent(ta.value, ta.selectionStart, ta.selectionEnd);
+      const res = wk.applyEditorEnterIndent(ta.value, ta.selectionStart, ta.selectionEnd);
       ta.value = res.value;
       ta.selectionStart = res.selectionStart;
       ta.selectionEnd = res.selectionEnd;
@@ -11040,7 +11761,7 @@ document.addEventListener("keydown", (e) => {
         inserted = false;
       }
       if (!inserted) {
-        const res = applyEditorTabIndent(ta.value, ta.selectionStart, ta.selectionEnd);
+        const res = wk.applyEditorTabIndent(ta.value, ta.selectionStart, ta.selectionEnd);
         ta.value = res.value;
         ta.selectionStart = res.selectionStart;
         ta.selectionEnd = res.selectionEnd;
@@ -11405,46 +12126,106 @@ document.addEventListener("submit", async (e) => {
     e.preventDefault();
     const prompt = String(state.createPrompt || "").trim();
     if (!prompt || state.creating) return;
-    state.creating = true;
-    render();
     const chosenEngine = state.createEngine;
+    const chosenCwd = state.createCwd;
     const chosenModel = String(state.createModel || "").trim();
     const effOpts = resolveEffortOptionsForEngine(chosenEngine, chosenModel);
     const effort = state.createEffort && effOpts.includes(state.createEffort) ? state.createEffort : "";
     setSavedModelPref(chosenEngine, chosenModel);
     setSavedEffortPref(chosenEngine, effort);
-    const res = await apiFetch("/api/ui/sessions/create", {
-      method: "POST",
-      body: JSON.stringify({
-        engine: chosenEngine,
-        cwd: state.createCwd,
-        newSession: true,
-        model: chosenModel,
-        effort,
-        prompt,
-      }),
-    });
+
+    const prevSessions = state.sessions;
+    const prevSelectedId = state.selectedId;
+    const prevActiveDetail = state.activeDetail;
+    const prevMobileOpen = state.mobileDetailOpen;
+
+    const tempId = `optimistic:${Date.now()}`;
+    const optimisticSess = {
+      id: tempId,
+      engine: chosenEngine,
+      cwd: chosenCwd,
+      projectPath: chosenCwd,
+      projectName: chosenCwd ? String(chosenCwd).split(/[\\/]/).filter(Boolean).pop() || "" : "",
+      title: prompt.slice(0, 60),
+      preview: prompt.slice(0, 140),
+      status: "running",
+      canReply: true,
+      canStop: false,
+      updatedAt: new Date().toISOString(),
+      timeline: [
+        {
+          kind: "user",
+          seq: 1,
+          text: prompt,
+          time: new Date().toISOString(),
+          _optimistic: true,
+        },
+      ],
+    };
+
+    state.creating = true;
+    state.showCreateModal = false;
+    state.createPrompt = "";
+    state.sessions = [optimisticSess, ...prevSessions];
+    state.selectedId = tempId;
+    state.activeDetail = optimisticSess;
+    state.stickyBottom = true;
+    state.mobileDetailOpen = true;
+    state.tabletDrawerOpen = false;
+    render();
+
+    let res;
+    try {
+      res = await apiFetch("/api/ui/sessions/create", {
+        method: "POST",
+        body: JSON.stringify({
+          engine: chosenEngine,
+          cwd: chosenCwd,
+          newSession: true,
+          model: chosenModel,
+          effort,
+          prompt,
+        }),
+      });
+    } catch (err) {
+      res = { ok: false, data: { error: err?.message || UI_COPY.session.createFailed } };
+    }
     state.creating = false;
     if (res.ok) {
-      state.showCreateModal = false;
-      state.createPrompt = "";
       if (res.data?.sessionKey) {
         const nextKey = res.data.sessionKey;
-        state.selectedId = nextKey;
-        state.stickyBottom = true;
-        persistSessionReadingAnchor(nextKey, { stickyBottom: true, anchorKey: "", anchorOffset: 0 });
-        state.mobileDetailOpen = true;
-        state.tabletDrawerOpen = false;
-        render();
-        await selectSessionById(nextKey);
-        void refreshSessionsSlice({ background: false });
+        const stillOnTemp = state.selectedId === tempId;
+        state.sessions = state.sessions.map((s) => (s.id === tempId ? { ...s, id: nextKey } : s));
+        if (stillOnTemp) {
+          state.selectedId = nextKey;
+          state.stickyBottom = true;
+          persistSessionReadingAnchor(nextKey, { stickyBottom: true, anchorKey: "", anchorOffset: 0 });
+          if (state.activeDetail?.id === tempId) {
+            state.activeDetail = { ...state.activeDetail, id: nextKey };
+          }
+          syncSessionUrl({ id: nextKey, engine: chosenEngine, sessionId: nextKey.split(":").slice(1).join(":") }, { replace: true });
+          const dRes = await fetchSessionDetail(nextKey, { silent: true });
+          if (dRes && !dRes.unchanged && !dRes.aborted && state.selectedId === nextKey) {
+            patchLiveRegions({ timelineChanged: true });
+          }
+        }
+        void refreshSessionsSlice({ background: true });
         return;
       }
-      await loadCockpitData({ targetId: state.selectedId });
+      state.sessions = state.sessions.filter((s) => s.id !== tempId);
+      await loadCockpitData({ targetId: prevSelectedId });
       if (state.activeDetail) syncSessionUrl(state.activeDetail);
-    } else {
-      pushToast(res.data?.error || UI_COPY.session.createFailed, true);
+      render();
+      return;
     }
+
+    state.sessions = prevSessions;
+    state.selectedId = prevSelectedId;
+    state.activeDetail = prevActiveDetail;
+    state.mobileDetailOpen = prevMobileOpen;
+    state.createPrompt = prompt;
+    state.showCreateModal = true;
+    pushToast(res.data?.error || UI_COPY.session.createFailed, true);
     render();
     return;
   }
@@ -11788,50 +12569,102 @@ async function commitRenameSession() {
   const inputId = scope === "header" ? "detail-rename-input" : "session-rename-input";
   const inputEl = document.getElementById(inputId);
   const rawTitle = inputEl instanceof HTMLInputElement ? inputEl.value : state.editingSessionDraft;
+  const cleanTitle = String(rawTitle ?? "").replace(/[\r\n]+/g, " ").trim().slice(0, 200);
+
+  const prevSnap = new Map();
+  const snapshotObj = (obj) => {
+    if (!obj || prevSnap.has(obj)) return;
+    prevSnap.set(obj, { title: obj.title, originalTitle: obj.originalTitle, hasCustomTitle: obj.hasCustomTitle });
+  };
+  const applyRenamePatch = (obj, nextTitle, nextOrig, hasCustom) => {
+    if (!obj) return;
+    obj.title = nextTitle || obj.originalTitle || obj.title;
+    obj.hasCustomTitle = hasCustom;
+    if (hasCustom) {
+      obj.originalTitle = nextOrig || obj.originalTitle || "";
+    } else {
+      delete obj.originalTitle;
+    }
+  };
+
+  for (const s of state.sessions) {
+    if (s.id === id) {
+      snapshotObj(s);
+      applyRenamePatch(s, cleanTitle || s.originalTitle || s.title, s.originalTitle || s.title, Boolean(cleanTitle));
+    }
+  }
+  if (state.activeDetail && state.activeDetail.id === id) {
+    snapshotObj(state.activeDetail);
+    applyRenamePatch(
+      state.activeDetail,
+      cleanTitle || state.activeDetail.originalTitle || state.activeDetail.title,
+      state.activeDetail.originalTitle || state.activeDetail.title,
+      Boolean(cleanTitle)
+    );
+  }
+  const cached = detailCache.get(id);
+  if (cached?.session) {
+    snapshotObj(cached.session);
+    applyRenamePatch(
+      cached.session,
+      cleanTitle || cached.session.originalTitle || cached.session.title,
+      cached.session.originalTitle || cached.session.title,
+      Boolean(cleanTitle)
+    );
+  }
+
+  state.editingSessionId = "";
+  state.editingSessionScope = "";
+  state.editingSessionDraft = "";
   state.renamingSession = true;
+  patchSessionListOnly({ force: true });
+  if (state.activeDetail && state.activeDetail.id === id) {
+    rerenderRenameRegion("header");
+  }
+
   try {
     const res = await apiFetch("/api/ui/sessions/rename", {
       method: "POST",
       body: JSON.stringify({ id, title: rawTitle }),
     });
-    const nextTitle = String(res?.title || "");
-    const nextOrig = String(res?.originalTitle || "");
-    const hasCustom = Boolean(res?.hasCustomTitle);
-
-    const patchObj = (obj) => {
-      if (!obj) return;
-      obj.title = nextTitle || obj.originalTitle || obj.title;
-      obj.hasCustomTitle = hasCustom;
-      if (hasCustom) {
-        obj.originalTitle = nextOrig || obj.originalTitle || "";
-      } else {
-        delete obj.originalTitle;
-      }
-    };
+    if (!res.ok) {
+      throw new Error(res.data?.error || UI_COPY.session.renameFailed || "Rename failed");
+    }
+    const payload = res.data || {};
+    const nextTitle = String(payload.title || "");
+    const nextOrig = String(payload.originalTitle || "");
+    const hasCustom = Boolean(payload.hasCustomTitle);
 
     for (const s of state.sessions) {
-      if (s.id === id) patchObj(s);
+      if (s.id === id) applyRenamePatch(s, nextTitle, nextOrig, hasCustom);
     }
     if (state.activeDetail && state.activeDetail.id === id) {
-      patchObj(state.activeDetail);
+      applyRenamePatch(state.activeDetail, nextTitle, nextOrig, hasCustom);
     }
-    const cached = detailCache.get(id);
-    if (cached?.session) patchObj(cached.session);
+    if (cached?.session) {
+      applyRenamePatch(cached.session, nextTitle, nextOrig, hasCustom);
+    }
 
-    state.editingSessionId = "";
-    state.editingSessionScope = "";
-    state.editingSessionDraft = "";
     state.renamingSession = false;
     patchSessionListOnly({ force: true });
     if (state.activeDetail && state.activeDetail.id === id) {
       rerenderRenameRegion("header");
     }
-    pushToast(res?.cleared ? UI_COPY.session.renameReset : UI_COPY.session.renameSaved);
+    pushToast(payload.cleared ? UI_COPY.session.renameReset : UI_COPY.session.renameSaved);
     if (!isLeftListRefreshFrozen()) scheduleDeferredListFlush(60);
   } catch (err) {
+    for (const [obj, prev] of prevSnap.entries()) {
+      obj.title = prev.title;
+      obj.hasCustomTitle = prev.hasCustomTitle;
+      if (prev.originalTitle !== undefined) obj.originalTitle = prev.originalTitle;
+      else delete obj.originalTitle;
+    }
     state.renamingSession = false;
+    patchSessionListOnly({ force: true });
+    if (state.activeDetail && state.activeDetail.id === id) {
+      rerenderRenameRegion("header");
+    }
     pushToast(`${UI_COPY.session.renameFailed}: ${err?.message || String(err)}`, true);
-    rerenderRenameRegion(scope);
   }
 }
 

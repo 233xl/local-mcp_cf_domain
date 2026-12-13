@@ -251,11 +251,14 @@ test("applyEditorShiftTabOutdent removes up to 2 spaces or 1 tab across single/m
 
 test("UI & CSS contracts: gutter user-select: none, transparent overlay with caret-color, #file-editor-input, IME & Tab handlers", () => {
   const appSrc = readFileSync(path.join(REPO_ROOT, "src", "ui", "public", "app.js"), "utf8");
+  const kitSrc = readFileSync(path.join(REPO_ROOT, "src", "ui", "public", "workspace-kit.js"), "utf8");
   const cssSrc = readFileSync(path.join(REPO_ROOT, "src", "ui", "public", "styles.css"), "utf8");
   const assetsSrc = readFileSync(path.join(REPO_ROOT, "src", "ui", "static-assets.js"), "utf8");
 
   assert.ok(assetsSrc.includes('routePath: "/assets/code-editor-helpers.js"'));
-  assert.ok(appSrc.includes('from "/assets/code-editor-helpers.js"'));
+  assert.ok(assetsSrc.includes('routePath: "/assets/workspace-kit.js"'));
+  assert.ok(kitSrc.includes('from "/assets/code-editor-helpers.js"'));
+  assert.ok(appSrc.includes('import("/assets/workspace-kit.js")'));
   assert.ok(appSrc.includes("renderCodePreviewMarkup("));
   assert.ok(appSrc.includes("renderCodeEditorMarkup("));
   assert.ok(appSrc.includes("compositionstart"));

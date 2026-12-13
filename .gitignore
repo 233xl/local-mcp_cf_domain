@@ -10,6 +10,7 @@ bin/
 .desktop-runtime/
 dist-release/
 desktop/renderer-dist/
+src/ui/public-dist/
 desktop/.generated/
 npm-debug.log*
 .DS_Store

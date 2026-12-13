@@ -385,6 +385,9 @@ export function attachReplyCapabilities(items, probeMap, registered) {
 export function stripInternalSession(s) {
   if (!s) return s;
   const { mtimeMs, _dshMeta, _openCodeMeta, _logTerminalDone, rolloutPath, source, sourcePath, sourceMtimeMs, sourceSize, ...rest } = s;
+  if (typeof rest.preview === "string" && rest.preview.length > 140) {
+    rest.preview = rest.preview.slice(0, 140);
+  }
   return rest;
 }
 

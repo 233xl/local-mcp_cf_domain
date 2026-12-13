@@ -316,7 +316,14 @@ test("Static assets negotiate Brotli/Gzip compression with Vary + ETag 304 and H
   assert.match(String(htmlRes.headers["vary"] || ""), /Accept-Encoding/i);
   const htmlText = brotliDecompressSync(htmlRes.body).toString("utf8");
   assert.match(htmlText, /<link\s+rel="modulepreload"\s+href="\/assets\/app\.js\?v=[0-9a-f]+"/);
-  assert.match(htmlText, /<link\s+rel="modulepreload"\s+href="\/assets\/copy\.js\?v=[0-9a-f]+"/);
+  assert.match(htmlText, /<link\s+rel="preload"\s+as="font"[^>]+href="\/assets\/fonts\/chakra-petch-600\.woff2\?v=[0-9a-f]+"/);
+  const versionRes = await fetch(`${baseUrl}/assets/version.json`);
+  const versionInfo = await versionRes.json();
+  if (versionInfo.bundled) {
+    assert.equal(htmlText.includes("copy.js"), false);
+  } else {
+    assert.match(htmlText, /<link\s+rel="modulepreload"\s+href="\/assets\/copy\.js\?v=[0-9a-f]+"/);
+  }
 
   const verMatch = htmlText.match(/\/assets\/app\.js\?v=([0-9a-f]+)/);
   assert.ok(verMatch?.[1]);
