@@ -506,7 +506,10 @@ test("WebRTC P2P security gate, STUN srflx classification, DataChannel cutover, 
     await hub.close();
     srv.closeAllConnections?.();
     await new Promise((r) => srv.close(r));
-    rmSync(tmpRoot, { recursive: true, force: true });
+    await delay(120);
+    try {
+      rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 12, retryDelay: 100 });
+    } catch {}
   });
 
   const clientCert = generateSelfSignedDtlsCert({ commonName: "test-client" });
@@ -785,7 +788,10 @@ test("Playwright Chromium E2E: real RTCPeerConnection upgrades to LAN Direct, st
     await hub.close();
     backendSrv.closeAllConnections?.();
     await new Promise((r) => backendSrv.close(r));
-    rmSync(tmpRoot, { recursive: true, force: true });
+    await delay(120);
+    try {
+      rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 12, retryDelay: 100 });
+    } catch {}
   });
 
   const pyScript = `
