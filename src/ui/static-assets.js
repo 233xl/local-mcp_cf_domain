@@ -126,8 +126,8 @@ export function rewriteJsImportsWithVersion(source, version) {
     (_, prefix, spec, quote) => `${prefix}${spec}?v=${version}${quote}`
   );
   out = out.replace(
-    /(\bimport\s*\(\s*["'])((?:\/assets\/|\.\/)[A-Za-z0-9_./-]+\.js)(["']\s*\))/g,
-    (_, prefix, spec, suffix) => `${prefix}${spec}?v=${version}${suffix}`
+    /(\bimport\s*\(\s*)(["'`])((?:\/assets\/|\.\/)[A-Za-z0-9_./-]+\.js)\2(\s*\))/g,
+    (_, prefix, quote, spec, suffix) => `${prefix}${quote}${spec}?v=${version}${quote}${suffix}`
   );
   return out;
 }

@@ -11,11 +11,18 @@ const uiDir = path.join(root, "src", "ui");
 const publicDir = path.join(uiDir, "public");
 const distDir = path.join(uiDir, "public-dist");
 
-function loadEsbuild() {
+const VIRTUAL_WEB_COPY = "\0lmcp-web-copy";
+const VIRTUAL_LAZY_HL = "\0lmcp-lazy-highlight";
+const VIRTUAL_ESC_STUB = "\0lmcp-esc-stub";
+
+function loadViteToolchain() {
   const req = createRequire(import.meta.url);
   const vitePath = req.resolve("vite", { paths: [root] });
   const viteReq = createRequire(vitePath);
-  return viteReq("esbuild");
+  const vite = viteReq("vite");
+  const { rolldown } = viteReq("rolldown");
+  const lightningcss = viteReq("lightningcss");
+  return { rolldown, lightningcss, minifyJs: vite.minify };
 }
 
 function measureCompressed(buf) {
@@ -72,77 +79,98 @@ async function buildTrimmedCopySource() {
 }
 
 function createWebResolverPlugin({ trimmedCopySource }) {
+  const lazyHighlightCode = [
+    'const esc=(v)=>String(v??"").replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll(\'"\',"&quot;").replaceAll("\'","&#39;");',
+    "export function highlightCode(codeText, opts) {",
+    "  const fn = globalThis.__lmcpHighlightCode;",
+    '  if (typeof fn === "function") return fn(codeText, opts);',
+    "  globalThis.__lmcpRequestHighlightRefresh?.();",
+    "  return esc(codeText);",
+    "}",
+  ].join("\n");
+
   return {
     name: "lmcp-web-ui-resolver",
-    setup(build) {
-      build.onResolve({ filter: /^\/assets\/workspace-kit\.js$/ }, () => ({
-        path: "/assets/workspace-kit.js",
-        external: true,
-      }));
-
-      build.onResolve({ filter: /^\/assets\/copy\.js$/ }, () => ({
-        path: path.join(uiDir, "copy.js"),
-        namespace: "lmcp-web-copy",
-      }));
-
-      build.onLoad({ filter: /.*/, namespace: "lmcp-web-copy" }, () => ({
-        contents: trimmedCopySource,
-        loader: "js",
-        resolveDir: uiDir,
-      }));
-
-      build.onResolve({ filter: /^\.\/syntax-highlight\.js$/ }, (args) => {
-        if (args.importer && args.importer.replace(/\\/g, "/").endsWith("/markdown.js")) {
-          return { path: "lmcp-lazy-highlight", namespace: "lmcp-lazy-highlight" };
-        }
-        return null;
-      });
-
-      build.onLoad({ filter: /.*/, namespace: "lmcp-lazy-highlight" }, () => ({
-        contents: [
-          'const esc=(v)=>String(v??"").replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll(\'"\',"&quot;").replaceAll("\'","&#39;");',
-          "export function highlightCode(codeText, opts) {",
-          "  const fn = globalThis.__lmcpHighlightCode;",
-          '  if (typeof fn === "function") return fn(codeText, opts);',
-          "  globalThis.__lmcpRequestHighlightRefresh?.();",
-          "  return esc(codeText);",
-          "}",
-        ].join("\n"),
-        loader: "js",
-      }));
-
-      build.onResolve({ filter: /^\/assets\/([A-Za-z0-9_./-]+\.js)$/ }, (args) => {
-        const rel = args.path.slice("/assets/".length);
-        return { path: path.join(publicDir, rel) };
-      });
+    resolveId(source, importer) {
+      if (source === "/assets/workspace-kit.js") {
+        return { id: "/assets/workspace-kit.js", external: true };
+      }
+      if (source === "/assets/copy.js") {
+        return VIRTUAL_WEB_COPY;
+      }
+      if (
+        source === "./syntax-highlight.js" &&
+        importer &&
+        importer.replace(/\\/g, "/").endsWith("/markdown.js")
+      ) {
+        return VIRTUAL_LAZY_HL;
+      }
+      if (/^\/assets\/([A-Za-z0-9_./-]+\.js)$/.test(source)) {
+        const rel = source.slice("/assets/".length);
+        return path.join(publicDir, rel);
+      }
+      return null;
+    },
+    load(id) {
+      if (id === VIRTUAL_WEB_COPY) return lazyLoad(trimmedCopySource);
+      if (id === VIRTUAL_LAZY_HL) return lazyLoad(lazyHighlightCode);
+      return null;
     },
   };
 }
 
+function lazyLoad(code) {
+  return { code, moduleType: "js" };
+}
+
 function createWorkspaceKitPlugin() {
+  const escStubCode = [
+    "export function escHtml(value) {",
+    '  return String(value ?? "").replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll(\'"\',"&quot;").replaceAll("\'","&#39;");',
+    "}",
+  ].join("\n");
+
   return {
     name: "lmcp-workspace-kit-resolver",
-    setup(build) {
-      build.onResolve({ filter: /^\/assets\/markdown\.js$/ }, () => ({
-        path: "lmcp-esc-stub",
-        namespace: "lmcp-esc-stub",
-      }));
-
-      build.onLoad({ filter: /.*/, namespace: "lmcp-esc-stub" }, () => ({
-        contents: [
-          "export function escHtml(value) {",
-          '  return String(value ?? "").replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll(\'"\',"&quot;").replaceAll("\'","&#39;");',
-          "}",
-        ].join("\n"),
-        loader: "js",
-      }));
-
-      build.onResolve({ filter: /^\/assets\/([A-Za-z0-9_./-]+\.js)$/ }, (args) => {
-        const rel = args.path.slice("/assets/".length);
-        return { path: path.join(publicDir, rel) };
-      });
+    resolveId(source) {
+      if (source === "/assets/markdown.js") {
+        return VIRTUAL_ESC_STUB;
+      }
+      if (/^\/assets\/([A-Za-z0-9_./-]+\.js)$/.test(source)) {
+        const rel = source.slice("/assets/".length);
+        return path.join(publicDir, rel);
+      }
+      return null;
+    },
+    load(id) {
+      if (id === VIRTUAL_ESC_STUB) return lazyLoad(escStubCode);
+      return null;
     },
   };
+}
+
+async function bundleSingleEntry(rolldown, { input, external = [], plugins = [] }) {
+  const bundle = await rolldown({
+    input,
+    external,
+    plugins,
+    platform: "browser",
+  });
+  try {
+    const { output } = await bundle.generate({
+      format: "es",
+      minify: true,
+      comments: false,
+      codeSplitting: false,
+    });
+    const entry = output.find((chunk) => chunk.type === "chunk" && chunk.isEntry);
+    if (!entry) {
+      throw new Error(`No entry chunk produced for ${input}`);
+    }
+    return entry.code;
+  } finally {
+    await bundle.close();
+  }
 }
 
 function minifyHtmlEntry(rawHtml) {
@@ -156,7 +184,7 @@ function minifyHtmlEntry(rawHtml) {
 }
 
 export async function buildWebUi({ silent = false } = {}) {
-  const esbuild = loadEsbuild();
+  const { rolldown, lightningcss, minifyJs } = loadViteToolchain();
   const trimmedCopySource = await buildTrimmedCopySource();
 
   const stageDir = `${distDir}.staging-${process.pid}`;
@@ -170,45 +198,32 @@ export async function buildWebUi({ silent = false } = {}) {
     const themeOut = path.join(stageDir, "theme-init.js");
     const htmlOut = path.join(stageDir, "index.html");
 
-    await esbuild.build({
-      entryPoints: [path.join(publicDir, "app.js")],
-      outfile: appOut,
-      bundle: true,
-      format: "esm",
-      platform: "browser",
-      target: ["es2022"],
-      minify: true,
-      legalComments: "none",
+    const appCode = await bundleSingleEntry(rolldown, {
+      input: path.join(publicDir, "app.js"),
+      external: ["/assets/workspace-kit.js"],
       plugins: [createWebResolverPlugin({ trimmedCopySource })],
     });
+    fs.writeFileSync(appOut, appCode, "utf8");
 
-    await esbuild.build({
-      entryPoints: [path.join(publicDir, "workspace-kit.js")],
-      outfile: kitOut,
-      bundle: true,
-      format: "esm",
-      platform: "browser",
-      target: ["es2022"],
-      minify: true,
-      legalComments: "none",
+    const kitCode = await bundleSingleEntry(rolldown, {
+      input: path.join(publicDir, "workspace-kit.js"),
       plugins: [createWorkspaceKitPlugin()],
     });
+    fs.writeFileSync(kitOut, kitCode, "utf8");
 
-    const cssRaw = fs.readFileSync(path.join(publicDir, "styles.css"), "utf8");
-    const cssMin = await esbuild.transform(cssRaw, {
-      loader: "css",
+    const cssRaw = fs.readFileSync(path.join(publicDir, "styles.css"));
+    const cssMin = lightningcss.transform({
+      filename: "styles.css",
+      code: cssRaw,
       minify: true,
-      legalComments: "none",
     });
-    fs.writeFileSync(cssOut, cssMin.code, "utf8");
+    fs.writeFileSync(cssOut, cssMin.code);
 
     const themeRaw = fs.readFileSync(path.join(publicDir, "theme-init.js"), "utf8");
-    const themeMin = await esbuild.transform(themeRaw, {
-      loader: "js",
-      minify: true,
-      target: ["es2022"],
-      legalComments: "none",
-    });
+    const themeMin = await minifyJs("theme-init.js", themeRaw);
+    if (Array.isArray(themeMin?.errors) && themeMin.errors.length > 0) {
+      throw new Error(`Failed minifying theme-init.js: ${themeMin.errors.map((e) => e.message || e).join("; ")}`);
+    }
     fs.writeFileSync(themeOut, themeMin.code, "utf8");
 
     const htmlRaw = fs.readFileSync(path.join(publicDir, "index.html"), "utf8");

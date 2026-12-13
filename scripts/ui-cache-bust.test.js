@@ -184,12 +184,13 @@ test("ES module submodule imports, manifest, and CSS font URLs carry synchronize
   assert.ok(css.includes(`url("/assets/fonts/chakra-petch-700.woff2?v=${version}")`));
 
   const rewrittenDynamic = rewriteJsImportsWithVersion(
-    `import "./side-effect.js";\nconst m = await import("./lazy.js");\nconst u = await import("/assets/other.js");`,
+    `import "./side-effect.js";\nconst m = await import("./lazy.js");\nconst u = await import("/assets/other.js");\nconst b = await import(\`/assets/oxc.js\`);`,
     "deadbeef01"
   );
   assert.ok(rewrittenDynamic.includes('import "./side-effect.js?v=deadbeef01"'));
   assert.ok(rewrittenDynamic.includes('import("./lazy.js?v=deadbeef01")'));
   assert.ok(rewrittenDynamic.includes('import("/assets/other.js?v=deadbeef01")'));
+  assert.ok(rewrittenDynamic.includes('import(`/assets/oxc.js?v=deadbeef01`)'));
 });
 
 test("matched ?v=<hash> returns browser + CDN immutable cache, while unversioned or stale ?v= returns revalidation headers", async (t) => {

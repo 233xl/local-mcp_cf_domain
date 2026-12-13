@@ -323,7 +323,7 @@ test("CLI supports isolated --profile alongside default instance and falls back 
   t.after(() => {
     try { cli("--profile", "alpha", "stop"); } catch {}
     try { cli("stop"); } catch {}
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   const sock = net.createServer();
