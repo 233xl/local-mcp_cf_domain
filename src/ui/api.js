@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { createReadStream, readFileSync } from "node:fs";
 import { chmod, lstat, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -17,6 +17,7 @@ import { isPathInside } from "../core/config.js";
 import { renderPortalPageHtml } from "../core/portal-page.js";
 import { corsHeaders } from "../core/protocol.js";
 import { getUnifiedUpdateStatus, recordUiActivityForMcp } from "../core/updater-client.js";
+import { acceptWebSocketUpgrade } from "../core/ws-server.js";
 import {
   createAttachmentStore,
   isSafeInlinePreviewMime,
@@ -372,6 +373,8 @@ export function createUiRouter({
 }) {
   const loginFailures = new Map();
   const sseClients = new Map();
+  const wsClients = new Map();
+  const sseClientsById = new Map();
   const sessionCtl = createSessionController({ config, agentHub, homeDir, dbPath });
   const sessionStream = createSessionStreamManager({ sessionCtl });
   const shellMgr = createShellManager({ config });
@@ -421,28 +424,158 @@ export function createUiRouter({
   }
   let lastSeenSecretKey = String(config.state.secretKey || "");
 
+  function normalizeLiveClientId(rawId) {
+    const clean = String(rawId || "").trim();
+    return /^[A-Za-z0-9_-]{8,96}$/.test(clean) ? clean : randomUUID();
+  }
+
+  function cleanupLiveClient(meta) {
+    if (!meta) return;
+    sessionStream.unsubscribe(meta);
+    if (meta.kind === "ws") {
+      wsClients.delete(meta.transport);
+      return;
+    }
+    sseClients.delete(meta.transport);
+    if (meta.id && sseClientsById.get(meta.id) === meta) {
+      sseClientsById.delete(meta.id);
+    }
+  }
+
+  function sendToLiveClient(meta, eventObj, prebuiltSsePayload = "", prebuiltJson = "") {
+    if (!meta) return false;
+    if (meta.kind === "ws") {
+      const ws = meta.transport;
+      if (!ws || ws.closed) {
+        cleanupLiveClient(meta);
+        return false;
+      }
+      const ok = prebuiltJson ? ws.sendText(prebuiltJson) : ws.sendJson(eventObj);
+      if (!ok) {
+        cleanupLiveClient(meta);
+        return false;
+      }
+      return true;
+    }
+    const res = meta.transport;
+    if (!res || res.writableEnded || res.destroyed) {
+      cleanupLiveClient(meta);
+      return false;
+    }
+    try {
+      const payload = prebuiltSsePayload || `data: ${prebuiltJson || JSON.stringify(eventObj)}\n\n`;
+      res.write(payload);
+      return true;
+    } catch {
+      cleanupLiveClient(meta);
+      return false;
+    }
+  }
+
+  function createLiveClientMeta({ kind, transport, clientId, sessionId = "", terminalId = "", workspaceCwd = "" }) {
+    const meta = {
+      id: clientId,
+      kind,
+      transport,
+      secretKey: String(config.state.secretKey || ""),
+      connectionMode: config.state.connectionMode,
+      sessionId: String(sessionId || "").trim(),
+      terminalId: String(terminalId || "").trim(),
+      workspaceCwd: String(workspaceCwd || "").trim(),
+      sendEvent(eventObj) {
+        return sendToLiveClient(meta, eventObj);
+      },
+    };
+    return meta;
+  }
+
+  function applyClientSubscription(meta, rawParams = {}) {
+    if (!meta || !rawParams || typeof rawParams !== "object") {
+      return { sessionId: "", terminalId: "", workspaceCwd: "" };
+    }
+    const prevSessionId = meta.sessionId;
+    const hasSession = "sessionId" in rawParams;
+    const hasTerminal = "terminalId" in rawParams;
+    const hasWorkspace = "workspaceCwd" in rawParams;
+    const sinceVersion = String(rawParams.sinceVersion ?? rawParams.version ?? "").trim();
+
+    if (hasSession) {
+      meta.sessionId = String(rawParams.sessionId || "").trim();
+    }
+    if (hasTerminal) {
+      meta.terminalId = String(rawParams.terminalId || "").trim();
+    }
+    if (hasWorkspace) {
+      meta.workspaceCwd = String(rawParams.workspaceCwd || "").trim();
+    }
+
+    if (hasSession && (meta.sessionId !== prevSessionId || rawParams.forceCatchup)) {
+      if (meta.sessionId) {
+        sessionStream.subscribe(meta, meta.sessionId, { sinceVersion });
+      } else {
+        sessionStream.unsubscribe(meta);
+      }
+    }
+
+    if (hasTerminal && meta.terminalId && rawParams.sinceShellSeq !== undefined) {
+      try {
+        const shellData = shellMgr.readOutput(meta.terminalId, Number(rawParams.sinceShellSeq || 0));
+        if (shellData && ((Array.isArray(shellData.chunks) && shellData.chunks.length > 0) || shellData.truncated)) {
+          sendToLiveClient(meta, {
+            type: "shell_output",
+            shellId: meta.terminalId,
+            seq: Number(shellData.latestSeq || 0),
+            status: shellData.shell?.status || "running",
+            chunks: shellData.chunks,
+            shell: shellData.shell,
+            truncated: Boolean(shellData.truncated),
+          });
+        }
+      } catch {}
+    }
+
+    return {
+      sessionId: meta.sessionId,
+      terminalId: meta.terminalId,
+      workspaceCwd: meta.workspaceCwd,
+    };
+  }
+
   function syncSecretRotationState() {
     const activeSecret = String(config.state.secretKey || "");
     if (activeSecret !== lastSeenSecretKey) {
       lastSeenSecretKey = activeSecret;
       loginFailures.clear();
-      revokeStaleSseClients();
+      revokeStaleLiveClients();
     }
   }
 
-  function revokeStaleSseClients() {
-    if (sseClients.size === 0) return;
+  function revokeStaleLiveClients() {
+    if (sseClients.size === 0 && wsClients.size === 0) return;
     if (config.state.connectionMode === "local") return;
     const activeSecret = String(config.state.secretKey || "");
-    for (const [clientRes, meta] of sseClients.entries()) {
+    const revokedPayload = { type: "auth_revoked", time: new Date().toISOString() };
+    const revokedJson = JSON.stringify(revokedPayload);
+    const revokedSse = `data: ${revokedJson}\n\n`;
+    for (const [clientRes, meta] of Array.from(sseClients.entries())) {
       if (meta.secretKey !== activeSecret) {
-        sseClients.delete(clientRes);
-        sessionStream.unsubscribe(clientRes);
+        cleanupLiveClient(meta);
         try {
-          clientRes.write(`data: ${JSON.stringify({ type: "auth_revoked", time: new Date().toISOString() })}\n\n`);
+          clientRes.write(revokedSse);
         } catch {}
         try {
           clientRes.end();
+        } catch {}
+      }
+    }
+    for (const [ws, meta] of Array.from(wsClients.entries())) {
+      if (meta.secretKey !== activeSecret) {
+        cleanupLiveClient(meta);
+        try {
+          ws.sendText(revokedJson);
+        } catch {}
+        try {
+          ws.close(1008, "auth_revoked");
         } catch {}
       }
     }
@@ -451,7 +584,7 @@ export function createUiRouter({
   config?.onSecretRotated?.(() => {
     lastSeenSecretKey = String(config.state.secretKey || "");
     loginFailures.clear();
-    revokeStaleSseClients();
+    revokeStaleLiveClients();
   });
 
   function requestCopy(req) {
@@ -486,8 +619,7 @@ export function createUiRouter({
     return verifySessionCookie(req);
   }
 
-  function checkSameOriginPost(req) {
-    if (req.method === "GET" || req.method === "HEAD") return true;
+  function checkSameOriginRequest(req) {
     const origin = req.headers.origin;
     if (!origin) return true;
     try {
@@ -500,27 +632,36 @@ export function createUiRouter({
     return false;
   }
 
-  function broadcastSse(event) {
-    revokeStaleSseClients();
-    if (sseClients.size === 0) return;
-    const data = `data: ${JSON.stringify(event)}\n\n`;
-    for (const [res] of sseClients) {
-      try {
-        res.write(data);
-      } catch {
-        sseClients.delete(res);
-        sessionStream.unsubscribe(res);
-      }
+  function checkSameOriginPost(req) {
+    if (req.method === "GET" || req.method === "HEAD") return true;
+    return checkSameOriginRequest(req);
+  }
+
+  function broadcastLiveEvent(event) {
+    revokeStaleLiveClients();
+    if (sseClients.size === 0 && wsClients.size === 0) return;
+    const json = JSON.stringify(event);
+    const sseData = `data: ${json}\n\n`;
+    const isShellTargetEvent =
+      (event?.type === "shell_output" || event?.type === "shell_exit") && Boolean(event?.shellId);
+
+    for (const meta of Array.from(wsClients.values())) {
+      if (isShellTargetEvent && meta.terminalId && meta.terminalId !== event.shellId) continue;
+      sendToLiveClient(meta, event, sseData, json);
+    }
+    for (const meta of Array.from(sseClients.values())) {
+      if (isShellTargetEvent && meta.terminalId && meta.terminalId !== event.shellId) continue;
+      sendToLiveClient(meta, event, sseData, json);
     }
   }
 
   sessionCtl.events.on("change", (ev) => {
     if (ev?.type !== "task_output_chunk" && ev?.type !== "acp_update") {
-      broadcastSse(ev);
+      broadcastLiveEvent(ev);
     }
     sessionStream.notifyEvent(ev);
   });
-  shellMgr.events.on("change", (ev) => broadcastSse(ev));
+  shellMgr.events.on("change", (ev) => broadcastLiveEvent(ev));
 
   function listEnabledSkills() {
     const res = discoverLocalSkills({
@@ -643,7 +784,7 @@ export function createUiRouter({
   let idlePulseTicks = 0;
   let keepaliveTicks = 0;
   const pulseTimer = setInterval(() => {
-    if (sseClients.size === 0) return;
+    if (sseClients.size === 0 && wsClients.size === 0) return;
     const active = Boolean(sessionCtl.hasActiveSessions?.());
     keepaliveTicks += 1;
     if (!active) {
@@ -651,12 +792,11 @@ export function createUiRouter({
       if (idlePulseTicks < 4) {
         if (keepaliveTicks >= 10) {
           keepaliveTicks = 0;
-          for (const [res] of sseClients) {
+          for (const [res, meta] of Array.from(sseClients.entries())) {
             try {
               res.write(": keepalive\n\n");
             } catch {
-              sseClients.delete(res);
-              sessionStream.unsubscribe(res);
+              cleanupLiveClient(meta);
             }
           }
         }
@@ -665,7 +805,7 @@ export function createUiRouter({
     }
     idlePulseTicks = 0;
     keepaliveTicks = 0;
-    broadcastSse({
+    broadcastLiveEvent({
       type: "pulse",
       active,
       uiVersion: staticAssets.getVersion(),
@@ -2016,7 +2156,19 @@ export function createUiRouter({
 
     if (req.method === "GET" && pathname === "/api/ui/stream") {
       const subscribedSessionId = String(url.searchParams.get("sessionId") || "").trim();
-      const sinceVersion = String(url.searchParams.get("version") || "").trim();
+      const subscribedTerminalId = String(url.searchParams.get("terminalId") || "").trim();
+      const subscribedWorkspaceCwd = String(url.searchParams.get("workspaceCwd") || "").trim();
+      const sinceVersion = String(url.searchParams.get("version") || url.searchParams.get("sinceVersion") || "").trim();
+      const clientId = normalizeLiveClientId(url.searchParams.get("clientId"));
+
+      const prevDup = sseClientsById.get(clientId);
+      if (prevDup) {
+        cleanupLiveClient(prevDup);
+        try {
+          prevDup.transport.end();
+        } catch {}
+      }
+
       res.writeHead(200, {
         ...SECURITY_HEADERS,
         "Content-Type": "text/event-stream; charset=utf-8",
@@ -2029,27 +2181,167 @@ export function createUiRouter({
       res.write(
         `data: ${JSON.stringify({
           type: "connected",
+          transport: "sse",
+          clientId,
           sessionId: subscribedSessionId || undefined,
+          ...(subscribedTerminalId ? { terminalId: subscribedTerminalId } : {}),
+          ...(subscribedWorkspaceCwd ? { workspaceCwd: subscribedWorkspaceCwd } : {}),
           uiVersion: staticAssets.getVersion(),
           time: new Date().toISOString(),
         })}\n\n`
       );
-      sseClients.set(res, {
-        secretKey: String(config.state.secretKey || ""),
-        connectionMode: config.state.connectionMode,
+      const meta = createLiveClientMeta({
+        kind: "sse",
+        transport: res,
+        clientId,
         sessionId: subscribedSessionId,
+        terminalId: subscribedTerminalId,
+        workspaceCwd: subscribedWorkspaceCwd,
       });
+      sseClients.set(res, meta);
+      sseClientsById.set(clientId, meta);
       if (subscribedSessionId) {
-        sessionStream.subscribe(res, subscribedSessionId, { sinceVersion });
+        sessionStream.subscribe(meta, subscribedSessionId, { sinceVersion });
       }
-      req.on("close", () => {
-        sseClients.delete(res);
-        sessionStream.unsubscribe(res);
-      });
+      const onClose = () => cleanupLiveClient(meta);
+      req.on("close", onClose);
+      res.on("close", onClose);
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/ui/stream/subscribe") {
+      let body;
+      try {
+        body = await readJsonBody(req, 32 * 1024);
+      } catch {
+        sendJson(res, 400, { ok: false, error: "Invalid request payload" }, SECURITY_HEADERS);
+        return true;
+      }
+      const clientId = String(body.clientId || "").trim();
+      const meta = clientId ? sseClientsById.get(clientId) : null;
+      if (!meta) {
+        sendJson(res, 404, { ok: false, error: "Stream client not found" }, SECURITY_HEADERS);
+        return true;
+      }
+      const nextSub = applyClientSubscription(meta, body);
+      sendJson(
+        res,
+        200,
+        { ok: true, clientId: meta.id, ...nextSub },
+        { ...SECURITY_HEADERS, "Cache-Control": "no-store" }
+      );
       return true;
     }
 
     sendJson(res, 404, { ok: false, error: "Not Found" }, SECURITY_HEADERS);
+    return true;
+  }
+
+  function handleUpgrade(req, socket, head, parsedUrl = null) {
+    let url = parsedUrl;
+    if (!url) {
+      try {
+        url = new URL(req.url || "/", "http://localhost");
+      } catch {
+        try {
+          socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+          socket.destroy();
+        } catch {}
+        return true;
+      }
+    }
+    if (url.pathname !== "/api/ui/ws") return false;
+
+    syncSecretRotationState();
+    if (!checkSameOriginRequest(req)) {
+      try {
+        socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+      } catch {}
+      return true;
+    }
+    if (!isUiAuthenticated(req, url)) {
+      try {
+        socket.write(
+          'HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\n\r\n{"ok":false,"error":"Unauthorized"}'
+        );
+        socket.destroy();
+      } catch {}
+      return true;
+    }
+
+    const subscribedSessionId = String(url.searchParams.get("sessionId") || "").trim();
+    const subscribedTerminalId = String(url.searchParams.get("terminalId") || "").trim();
+    const subscribedWorkspaceCwd = String(url.searchParams.get("workspaceCwd") || "").trim();
+    const sinceVersion = String(url.searchParams.get("version") || url.searchParams.get("sinceVersion") || "").trim();
+    const clientId = normalizeLiveClientId(url.searchParams.get("clientId"));
+
+    const meta = createLiveClientMeta({
+      kind: "ws",
+      transport: null,
+      clientId,
+      sessionId: subscribedSessionId,
+      terminalId: subscribedTerminalId,
+      workspaceCwd: subscribedWorkspaceCwd,
+    });
+
+    const ws = acceptWebSocketUpgrade(req, socket, head, {
+      maxMessageBytes: 1024 * 1024,
+      keepaliveMs: 25_000,
+      extraHeaders: { ...SECURITY_HEADERS },
+      onText(text) {
+        syncSecretRotationState();
+        if (ws.closed) return;
+        let msg;
+        try {
+          msg = JSON.parse(text);
+        } catch {
+          return;
+        }
+        if (!msg || typeof msg !== "object") return;
+        if (msg.type === "ping") {
+          ws.sendJson({ type: "pong", ts: msg.ts ?? null, serverTime: Date.now() });
+          return;
+        }
+        if (msg.type === "subscribe") {
+          const nextSub = applyClientSubscription(meta, msg);
+          ws.sendJson({
+            type: "subscribed",
+            ...nextSub,
+            time: new Date().toISOString(),
+          });
+          return;
+        }
+        if (msg.type === "unsubscribe") {
+          const nextSub = applyClientSubscription(meta, { sessionId: "", terminalId: "", workspaceCwd: "" });
+          ws.sendJson({
+            type: "subscribed",
+            ...nextSub,
+            time: new Date().toISOString(),
+          });
+        }
+      },
+      onClose() {
+        cleanupLiveClient(meta);
+      },
+    });
+    if (!ws) return true;
+
+    meta.transport = ws;
+    wsClients.set(ws, meta);
+    ws.sendJson({
+      type: "connected",
+      transport: "ws",
+      clientId,
+      ...(subscribedSessionId ? { sessionId: subscribedSessionId } : {}),
+      ...(subscribedTerminalId ? { terminalId: subscribedTerminalId } : {}),
+      ...(subscribedWorkspaceCwd ? { workspaceCwd: subscribedWorkspaceCwd } : {}),
+      uiVersion: staticAssets.getVersion(),
+      time: new Date().toISOString(),
+    });
+    if (subscribedSessionId) {
+      sessionStream.subscribe(meta, subscribedSessionId, { sinceVersion });
+    }
     return true;
   }
 
@@ -2058,11 +2350,28 @@ export function createUiRouter({
     sessionStream.close();
     shellMgr.closeAll();
     sessionCtl.close();
-    for (const [res] of sseClients) {
-      try { res.end(); } catch {}
+    for (const [ws] of Array.from(wsClients.entries())) {
+      try {
+        ws.close(1001, "server_shutdown");
+      } catch {}
+    }
+    wsClients.clear();
+    for (const [res] of Array.from(sseClients.entries())) {
+      try {
+        res.end();
+      } catch {}
     }
     sseClients.clear();
+    sseClientsById.clear();
   }
 
-  return { handle, close, sessionCtl, shellMgr, getAssetVersion: () => staticAssets.getVersion() };
+  return {
+    handle,
+    handleUpgrade,
+    close,
+    sessionCtl,
+    shellMgr,
+    getAssetVersion: () => staticAssets.getVersion(),
+    getLiveClientCounts: () => ({ ws: wsClients.size, sse: sseClients.size }),
+  };
 }

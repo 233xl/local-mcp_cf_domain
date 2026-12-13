@@ -562,15 +562,24 @@ const state = {
   mobileTopMenuOpen: false,
   rttPopoverOpen: false,
   rttPopoverOrigin: "",
-  sseState: "idle",
+  transportState: "idle",
+  transportMode: "ws",
+  transportClientId: "",
   netStats: {
     lastRttMs: null,
     avgRttMs: null,
+    probeMedianMs: null,
     probing: false,
-    probeMinMs: null,
     consecutiveFailures: 0,
+    disconnectedSince: 0,
+    showOfflineAlert: false,
     online: typeof navigator !== "undefined" ? navigator.onLine !== false : true,
     lastMeasuredAt: 0,
+    transportMode: "ws",
+    wsOpenCount: 0,
+    sseOpenCount: 0,
+    reconnectCount: 0,
+    subscribeCount: 0,
   },
   loadingDetailFor: "",
   showDetailSkeleton: "",
@@ -720,13 +729,23 @@ const prefetchCooldown = new Map();
 const readingAnchorMemMap = loadReadingAnchorsMap(getSafeSessionStorage());
 const workspaceContextMemMap = loadWorkspaceContextsMap(getSafeLocalStorage());
 
-let sseSource = null;
-let sseSubscribedSessionId = "";
-let sseHadConnectedOnce = false;
-let sseReconnectAttempts = 0;
-let sseReconnectTimer = null;
-let sseWatchdogTimer = null;
-let sseLastMessageAt = 0;
+let liveWs = null;
+let liveSse = null;
+let liveMode = "ws";
+let wsSupported = typeof WebSocket === "function";
+let wsEverOpened = false;
+let wsConsecutiveOpenFailures = 0;
+let liveHadConnectedOnce = false;
+let liveReconnectAttempts = 0;
+let liveReconnectTimer = null;
+let liveWatchdogTimer = null;
+let livePingTimer = null;
+let graceAlertTimer = null;
+let liveLastMessageAt = 0;
+let liveSubscribed = { sessionId: "", terminalId: "", workspaceCwd: "" };
+const pendingWsPings = new Map();
+let wsPingSeq = 0;
+let sseClientId = "";
 let lastFocusSyncAt = 0;
 let postSendFallbackTimer = null;
 let pendingSelectionDeltaDetail = null;
@@ -1622,73 +1641,156 @@ function nowPerfMs() {
   return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
 }
 
+const NET_ALERT_GRACE_MS = 4500;
+const WS_HEARTBEAT_VISIBLE_MS = 25_000;
+const WS_HEARTBEAT_HIDDEN_MS = 60_000;
+const RECONNECT_BACKOFF_STEPS_MS = [300, 900, 2000, 3500, 5000];
+
+function isLiveTransportOpen() {
+  if (liveMode === "ws") {
+    return Boolean(liveWs && liveWs.readyState === WebSocket.OPEN);
+  }
+  if (liveMode === "sse") {
+    return Boolean(liveSse && liveSse.readyState === 1);
+  }
+  return false;
+}
+
+function shouldShowNetworkAlert() {
+  const ns = state.netStats;
+  if (ns.online === false) return true;
+  return Boolean(ns.showOfflineAlert);
+}
+
+function syncNetMetricsSnapshot() {
+  try {
+    const ns = state.netStats;
+    window.__lmcpNetMetrics = {
+      mode: liveMode,
+      state: state.transportState,
+      clientId: state.transportClientId,
+      wsOpenCount: Number(ns.wsOpenCount || 0),
+      sseOpenCount: Number(ns.sseOpenCount || 0),
+      reconnectCount: Number(ns.reconnectCount || 0),
+      subscribeCount: Number(ns.subscribeCount || 0),
+      lastRttMs: ns.lastRttMs,
+      avgRttMs: ns.avgRttMs,
+      alertVisible: shouldShowNetworkAlert(),
+      subscribed: { ...liveSubscribed },
+    };
+  } catch {}
+}
+
+function clearNetworkGraceAlert({ patch = false } = {}) {
+  if (graceAlertTimer) {
+    clearTimeout(graceAlertTimer);
+    graceAlertTimer = null;
+  }
+  const ns = state.netStats;
+  const changed = Boolean(ns.showOfflineAlert || ns.disconnectedSince || ns.consecutiveFailures);
+  ns.disconnectedSince = 0;
+  ns.showOfflineAlert = false;
+  ns.consecutiveFailures = 0;
+  if (patch && changed) {
+    patchNetworkStatusPill();
+  } else {
+    syncNetMetricsSnapshot();
+  }
+}
+
+function armNetworkGraceAlertTimer() {
+  const ns = state.netStats;
+  if (!ns.disconnectedSince) {
+    ns.disconnectedSince = Date.now();
+  }
+  if (ns.online === false) {
+    ns.showOfflineAlert = true;
+    patchNetworkStatusPill();
+    return;
+  }
+  if (ns.showOfflineAlert || graceAlertTimer) return;
+  const elapsed = Date.now() - ns.disconnectedSince;
+  const waitMs = Math.max(0, NET_ALERT_GRACE_MS - elapsed);
+  graceAlertTimer = setTimeout(() => {
+    graceAlertTimer = null;
+    if (!state.authenticated || document.hidden) return;
+    const stillDown =
+      state.netStats.online === false ||
+      !isLiveTransportOpen() ||
+      state.netStats.consecutiveFailures > 0;
+    if (stillDown && state.netStats.disconnectedSince > 0) {
+      state.netStats.showOfflineAlert = true;
+      patchNetworkStatusPill();
+    }
+  }, waitMs);
+}
+
 function recordNetworkRtt(rttMs) {
   const clean = Math.max(1, Math.round(Number(rttMs) || 0));
   const ns = state.netStats;
   ns.lastRttMs = clean;
   ns.avgRttMs = ns.avgRttMs === null ? clean : Math.round(ns.avgRttMs * 0.65 + clean * 0.35);
-  ns.consecutiveFailures = 0;
   ns.online = true;
   ns.lastMeasuredAt = Date.now();
+  clearNetworkGraceAlert({ patch: false });
   patchNetworkStatusPill();
 }
 
 function recordNetworkFailure() {
   const ns = state.netStats;
   ns.consecutiveFailures = Number(ns.consecutiveFailures || 0) + 1;
+  if (!isLiveTransportOpen()) {
+    armNetworkGraceAlertTimer();
+  }
   patchNetworkStatusPill();
 }
 
-function resolveNetworkPillView() {
+function resolveNetworkTelemetryView() {
   const wb = wbCopy();
   const ns = state.netStats;
+  const isSse = liveMode === "sse" || ns.transportMode === "sse";
+  const protoShort = isSse ? wb.netProtoShortSse || "SSE" : wb.netProtoShortWs || "WS";
+  const protoLabel = isSse ? wb.netProtoSse || "SSE Stream" : wb.netProtoWs || "WebSocket";
+  const alertActive = shouldShowNetworkAlert();
+
+  let tone = "muted";
+  let badgeText = `[ ${protoShort} ]`;
+  let statusText = wb.rttPending || "--ms";
+
   if (ns.probing) {
-    return {
-      tone: "gold",
-      label: wb.rttProbing || "Probing…",
-      title: wb.rttTitle || "Link latency",
-    };
+    tone = "gold";
+    statusText = wb.rttProbing || "Probing…";
+    badgeText = `[ ${protoShort} · ${statusText} ]`;
+  } else if (ns.online === false) {
+    tone = "err";
+    statusText = wb.rttOffline || "Offline";
+    badgeText = `[ ${statusText} ]`;
+  } else if (alertActive) {
+    tone = "err";
+    statusText = wb.rttReconnecting || "Reconnecting…";
+    badgeText = `[ ${statusText} ]`;
+  } else if (ns.lastRttMs !== null) {
+    const ms = ns.lastRttMs;
+    tone = ms >= 180 ? "gold" : "ok";
+    statusText = (wb.rttGood || "{ms}ms").replace("{ms}", String(ms));
+    badgeText = `[ ${protoShort} · ${statusText} ]`;
+  } else if (state.transportState === "open") {
+    tone = "ok";
+    statusText = protoLabel;
+    badgeText = `[ ${protoShort} ]`;
   }
-  if (ns.online === false) {
-    return {
-      tone: "err",
-      label: wb.rttOffline || "Offline",
-      title: wb.rttTitle || "Link latency",
-    };
-  }
-  if (ns.consecutiveFailures > 0 || state.sseState === "reconnecting") {
-    return {
-      tone: "err",
-      label: wb.rttReconnecting || "Reconnecting…",
-      title: wb.rttTitle || "Link latency",
-    };
-  }
-  if (ns.lastRttMs === null) {
-    return {
-      tone: "muted",
-      label: wb.rttPending || "--ms",
-      title: wb.rttTitle || "Link latency",
-    };
-  }
-  const ms = ns.lastRttMs;
-  if (ms >= 350) {
-    return {
-      tone: "warn",
-      label: (wb.rttSlow || "{ms}ms · Slow").replace("{ms}", String(ms)),
-      title: wb.rttTitle || "Link latency",
-    };
-  }
-  if (ms >= 120) {
-    return {
-      tone: "gold",
-      label: (wb.rttGood || "{ms}ms").replace("{ms}", String(ms)),
-      title: wb.rttTitle || "Link latency",
-    };
-  }
+
   return {
-    tone: "ok",
-    label: (wb.rttGood || "{ms}ms").replace("{ms}", String(ms)),
-    title: wb.rttTitle || "Link latency",
+    tone,
+    protoShort,
+    protoLabel,
+    badgeText,
+    statusText,
+    alertActive,
+    alertLabel: ns.online === false ? wb.rttOffline || "Offline" : wb.rttReconnecting || "Reconnecting…",
+    title: wb.rttTitle || "Click to inspect link status & probe",
+    lastText: ns.lastRttMs !== null ? `${ns.lastRttMs}ms` : wb.rttPending || "--ms",
+    avgText: ns.avgRttMs !== null ? `${ns.avgRttMs}ms` : wb.rttPending || "--ms",
   };
 }
 
@@ -1696,28 +1798,20 @@ function renderLinkRttPopoverMarkup(originKey = "") {
   if (!state.rttPopoverOpen || (originKey && state.rttPopoverOrigin !== originKey)) return "";
   const wb = wbCopy();
   const ns = state.netStats;
-  const view = resolveNetworkPillView();
-  const lastText = ns.lastRttMs !== null ? `${ns.lastRttMs}ms` : wb.rttPending || "--ms";
-  const avgText = ns.avgRttMs !== null ? `${ns.avgRttMs}ms` : wb.rttPending || "--ms";
-  const modeText =
-    state.connectionMode === "local"
-      ? "LOCAL"
-      : window.location.protocol === "https:"
-      ? "TUNNEL / HTTPS"
-      : "HTTP";
+  const view = resolveNetworkTelemetryView();
   return `
     <div class="combo-popover rtt-popover" id="rtt-popover" data-combo-popover="rtt" data-rtt-origin="${esc(originKey || state.rttPopoverOrigin || "desktop")}">
       <div class="rtt-popover-head">
-        <span class="rtt-popover-title">${esc(wb.rttPopoverTitle || "Link Latency")}</span>
+        <span class="rtt-popover-title">${esc(wb.rttPopoverTitle || "Link Status")}</span>
         <span class="status-pill rtt-pill-badge tone-${esc(view.tone)}">
           <span class="status-dot"></span>
-          <span>${esc(view.label)}</span>
+          <span>${esc(view.statusText)}</span>
         </span>
       </div>
       <div class="rtt-popover-rows">
-        <div class="rtt-popover-row"><span>${esc(wb.rttLastLabel || "Last RTT")}</span><strong data-rtt-field="last">${esc(lastText)}</strong></div>
-        <div class="rtt-popover-row"><span>${esc(wb.rttAvgLabel || "Avg RTT")}</span><strong data-rtt-field="avg">${esc(avgText)}</strong></div>
-        <div class="rtt-popover-row"><span>${esc(wb.rttModeLabel || "Mode")}</span><strong data-rtt-field="mode">${esc(modeText)}</strong></div>
+        <div class="rtt-popover-row"><span>${esc(wb.rttModeLabel || "Protocol")}</span><strong data-rtt-field="mode">${esc(view.protoLabel)}</strong></div>
+        <div class="rtt-popover-row"><span>${esc(wb.rttLastLabel || "Ping RTT")}</span><strong data-rtt-field="last">${esc(view.lastText)}</strong></div>
+        <div class="rtt-popover-row"><span>${esc(wb.rttAvgLabel || "Avg RTT")}</span><strong data-rtt-field="avg">${esc(view.avgText)}</strong></div>
       </div>
       <div class="rtt-popover-foot">
         <button type="button" class="btn btn-gold btn-compact" data-action="probe-link-rtt" ${ns.probing ? "disabled" : ""}>
@@ -1729,49 +1823,123 @@ function renderLinkRttPopoverMarkup(originKey = "") {
   `;
 }
 
-function renderLinkRttPillMarkup(variantClass = "", originKey = "desktop") {
-  const view = resolveNetworkPillView();
+function renderDesktopNetBadgeMarkup() {
+  const view = resolveNetworkTelemetryView();
   return `
-    <div class="rtt-wrap ${esc(variantClass)}" data-rtt-origin="${esc(originKey)}">
+    <div class="rtt-wrap desktop-only-rtt" data-rtt-origin="desktop">
       <button
         type="button"
-        class="link-rtt-pill tone-${esc(view.tone)}${state.netStats.probing ? " is-probing" : ""}"
+        class="link-rtt-pill is-desktop-bracket tone-${esc(view.tone)}${state.netStats.probing ? " is-probing" : ""}"
         data-action="toggle-rtt-popover"
         title="${esc(view.title)}"
-        aria-label="${esc(view.title)}: ${esc(view.label)}"
+        aria-label="${esc(view.title)}: ${esc(view.badgeText)}"
       >
         <span class="status-dot"></span>
-        <span class="link-rtt-text">${esc(view.label)}</span>
+        <span class="link-rtt-text">${esc(view.badgeText)}</span>
       </button>
-      ${renderLinkRttPopoverMarkup(originKey)}
+      ${renderLinkRttPopoverMarkup("desktop")}
     </div>
   `;
 }
 
-function patchNetworkStatusPill() {
+function renderNetAlertPillMarkup(id, variantClass = "") {
+  const view = resolveNetworkTelemetryView();
+  const visible = view.alertActive;
+  return `
+    <span
+      id="${esc(id)}"
+      class="net-alert-pill ${esc(variantClass)} tone-err${visible ? " is-visible" : ""}"
+      role="status"
+      aria-live="polite"
+      ${visible ? "" : "hidden"}
+    ><span class="status-dot"></span><span class="net-alert-text">${visible ? esc(view.alertLabel) : ""}</span></span>
+  `;
+}
+
+function renderMobileMoreNetCardMarkup() {
   const wb = wbCopy();
   const ns = state.netStats;
-  const view = resolveNetworkPillView();
-  for (const btn of document.querySelectorAll(".link-rtt-pill")) {
-    btn.className = `link-rtt-pill tone-${view.tone}${ns.probing ? " is-probing" : ""}`;
+  const view = resolveNetworkTelemetryView();
+  return `
+    <div class="topbar-more-net-card" data-net-card="mobile-menu">
+      <div class="topbar-more-net-head">
+        <span class="topbar-more-net-proto">
+          <span class="status-dot tone-${esc(view.tone)}"></span>
+          <span data-net-field="proto">${esc(view.protoLabel)}</span>
+        </span>
+        <button type="button" class="btn btn-gold btn-compact topbar-more-probe-btn" data-action="probe-link-rtt" ${ns.probing ? "disabled" : ""}>
+          ${ICONS.activity}
+          <span>${esc(ns.probing ? wb.rttProbing || "Probing…" : wb.rttTestBtn || "Probe Now")}</span>
+        </button>
+      </div>
+      <div class="topbar-more-net-metrics">
+        <span>${esc(wb.rttLastLabel || "Ping RTT")}: <strong data-net-field="last">${esc(view.lastText)}</strong></span>
+        <span>${esc(wb.rttAvgLabel || "Avg RTT")}: <strong data-net-field="avg">${esc(view.avgText)}</strong></span>
+      </div>
+    </div>
+    <div class="topbar-more-divider"></div>
+  `;
+}
+
+function patchNetworkStatusPill() {
+  syncNetMetricsSnapshot();
+  const wb = wbCopy();
+  const ns = state.netStats;
+  const view = resolveNetworkTelemetryView();
+
+  for (const btn of document.querySelectorAll(".desktop-only-rtt .link-rtt-pill")) {
+    btn.className = `link-rtt-pill is-desktop-bracket tone-${view.tone}${ns.probing ? " is-probing" : ""}`;
     btn.title = view.title;
-    btn.setAttribute("aria-label", `${view.title}: ${view.label}`);
+    btn.setAttribute("aria-label", `${view.title}: ${view.badgeText}`);
     const txt = btn.querySelector(".link-rtt-text");
-    if (txt && txt.textContent !== view.label) txt.textContent = view.label;
+    if (txt && txt.textContent !== view.badgeText) txt.textContent = view.badgeText;
   }
+
+  for (const alertId of ["topbar-net-alert", "detail-net-alert"]) {
+    const el = document.getElementById(alertId);
+    if (!el) continue;
+    el.classList.toggle("is-visible", view.alertActive);
+    if (view.alertActive) el.removeAttribute("hidden");
+    else el.setAttribute("hidden", "");
+    const txt = el.querySelector(".net-alert-text");
+    const nextAlertText = view.alertActive ? view.alertLabel : "";
+    if (txt && txt.textContent !== nextAlertText) txt.textContent = nextAlertText;
+  }
+
   const pop = document.getElementById("rtt-popover");
   if (state.rttPopoverOpen && pop) {
     const badge = pop.querySelector(".rtt-pill-badge");
     if (badge) {
       badge.className = `status-pill rtt-pill-badge tone-${view.tone}`;
       const badgeText = badge.querySelector("span:last-child");
-      if (badgeText && badgeText.textContent !== view.label) badgeText.textContent = view.label;
+      if (badgeText && badgeText.textContent !== view.statusText) badgeText.textContent = view.statusText;
     }
+    const modeEl = pop.querySelector('[data-rtt-field="mode"]');
+    if (modeEl) modeEl.textContent = view.protoLabel;
     const lastEl = pop.querySelector('[data-rtt-field="last"]');
-    if (lastEl) lastEl.textContent = ns.lastRttMs !== null ? `${ns.lastRttMs}ms` : wb.rttPending || "--ms";
+    if (lastEl) lastEl.textContent = view.lastText;
     const avgEl = pop.querySelector('[data-rtt-field="avg"]');
-    if (avgEl) avgEl.textContent = ns.avgRttMs !== null ? `${ns.avgRttMs}ms` : wb.rttPending || "--ms";
+    if (avgEl) avgEl.textContent = view.avgText;
     const probeBtn = pop.querySelector('[data-action="probe-link-rtt"]');
+    if (probeBtn) {
+      probeBtn.disabled = Boolean(ns.probing);
+      const labelSpan = probeBtn.querySelector("span");
+      const nextBtnText = ns.probing ? wb.rttProbing || "Probing…" : wb.rttTestBtn || "Probe Now";
+      if (labelSpan && labelSpan.textContent !== nextBtnText) labelSpan.textContent = nextBtnText;
+    }
+  }
+
+  const menuCard = document.querySelector(".topbar-more-net-card");
+  if (menuCard) {
+    const dot = menuCard.querySelector(".status-dot");
+    if (dot) dot.className = `status-dot tone-${view.tone}`;
+    const protoEl = menuCard.querySelector('[data-net-field="proto"]');
+    if (protoEl) protoEl.textContent = view.protoLabel;
+    const lastEl = menuCard.querySelector('[data-net-field="last"]');
+    if (lastEl) lastEl.textContent = view.lastText;
+    const avgEl = menuCard.querySelector('[data-net-field="avg"]');
+    if (avgEl) avgEl.textContent = view.avgText;
+    const probeBtn = menuCard.querySelector('[data-action="probe-link-rtt"]');
     if (probeBtn) {
       probeBtn.disabled = Boolean(ns.probing);
       const labelSpan = probeBtn.querySelector("span");
@@ -1781,20 +1949,66 @@ function patchNetworkStatusPill() {
   }
 }
 
+async function measureWsPing(timeoutMs = 3500) {
+  const ws = liveWs;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return null;
+  const pingId = ++wsPingSeq;
+  const t0 = nowPerfMs();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingWsPings.delete(pingId);
+      if (liveWs === ws && !document.hidden && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.close(4000, "ping_timeout");
+        } catch {}
+      }
+      resolve(null);
+    }, timeoutMs);
+    pendingWsPings.set(pingId, { t0, timer, resolve });
+    try {
+      ws.send(JSON.stringify({ type: "ping", ts: pingId }));
+    } catch {
+      clearTimeout(timer);
+      pendingWsPings.delete(pingId);
+      resolve(null);
+    }
+  });
+}
+
+async function measureHttpPing() {
+  const t0 = nowPerfMs();
+  try {
+    const res = await apiFetch(`/api/ui/ping?t=${Date.now()}`, { trackRtt: true });
+    if (res.ok) {
+      const rtt = Math.max(1, Math.round(nowPerfMs() - t0));
+      recordNetworkRtt(rtt);
+      return rtt;
+    }
+  } catch {}
+  return null;
+}
+
 async function runActiveLinkProbe() {
   if (state.netStats.probing) return;
   state.netStats.probing = true;
   patchNetworkStatusPill();
   try {
-    let minMs = Infinity;
-    for (let i = 0; i < 2; i += 1) {
-      const res = await apiFetch(`/api/ui/ping?t=${Date.now()}_${i}`, { trackRtt: true });
-      if (res.ok && state.netStats.lastRttMs !== null) {
-        minMs = Math.min(minMs, state.netStats.lastRttMs);
-      }
+    if (!isLiveTransportOpen() && state.authenticated) {
+      startLiveTransport();
     }
-    if (Number.isFinite(minMs)) {
-      state.netStats.probeMinMs = minMs;
+    const samples = [];
+    for (let i = 0; i < 3; i += 1) {
+      const rtt =
+        liveMode === "ws" && liveWs && liveWs.readyState === WebSocket.OPEN
+          ? await measureWsPing(3500)
+          : await measureHttpPing();
+      if (rtt !== null) samples.push(rtt);
+    }
+    if (samples.length > 0) {
+      samples.sort((a, b) => a - b);
+      const medianMs = samples[Math.floor(samples.length / 2)];
+      state.netStats.probeMedianMs = medianMs;
+      recordNetworkRtt(medianMs);
     }
   } catch {} finally {
     state.netStats.probing = false;
@@ -1820,12 +2034,21 @@ async function apiFetch(url, options = {}) {
     }
     throw err;
   }
-  const rttMs = nowPerfMs() - t0;
-  recordNetworkRtt(rttMs);
+  if (options.trackRtt === true) {
+    recordNetworkRtt(nowPerfMs() - t0);
+  } else {
+    state.netStats.online = true;
+    if (state.netStats.consecutiveFailures > 0) {
+      state.netStats.consecutiveFailures = 0;
+      if (isLiveTransportOpen()) {
+        clearNetworkGraceAlert({ patch: true });
+      }
+    }
+  }
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && state.authenticated) {
     state.authenticated = false;
-    stopSse();
+    stopLiveTransport();
     window.location.reload();
   }
   return { status: res.status, ok: res.ok, data };
@@ -2286,7 +2509,7 @@ function bindMobileViewportEngine() {
     const parsed = parseRouteFromPathname(window.location.pathname);
     if (parsed) {
       const matched = matchSessionForRoute(parsed, state.sessions);
-      if (matched && matched.id !== state.selectedId) {
+        if (matched && matched.id !== state.selectedId) {
         captureAndPersistActiveTimelineAnchor();
         persistActiveRightWorkspaceState();
         const savedAnchor = getSessionReadingAnchor(matched.id);
@@ -2294,6 +2517,7 @@ function bindMobileViewportEngine() {
         state.stickyBottom = savedAnchor ? savedAnchor.stickyBottom !== false : true;
         state.mobileDetailOpen = true;
         state.activeDetail = { ...matched, timeline: [] };
+        syncLiveSubscription();
         render();
         await fetchSessionDetail(matched.id);
         render();
@@ -2373,19 +2597,6 @@ async function bootstrap() {
     }
   }
   scheduleInitialTopPrefetch();
-  if (document.documentElement.dataset.netWatchBound !== "1") {
-    document.documentElement.dataset.netWatchBound = "1";
-    window.addEventListener("online", () => {
-      state.netStats.online = true;
-      state.netStats.consecutiveFailures = 0;
-      patchNetworkStatusPill();
-      void runActiveLinkProbe();
-    });
-    window.addEventListener("offline", () => {
-      state.netStats.online = false;
-      patchNetworkStatusPill();
-    });
-  }
   if (document.documentElement.dataset.pagehideBound !== "1") {
     document.documentElement.dataset.pagehideBound = "1";
     window.addEventListener("pagehide", () => {
@@ -2393,7 +2604,7 @@ async function bootstrap() {
       persistActiveRightWorkspaceState();
     });
   }
-  startSse();
+  startLiveTransport();
 }
 
 function scheduleInitialTopPrefetch() {
@@ -3288,8 +3499,8 @@ async function selectSessionById(id) {
   state.rttPopoverOpen = false;
   state.rttPopoverOrigin = "";
   state.mobileDetailOpen = true;
-  if (state.authenticated && sseSubscribedSessionId !== id) {
-    startSse();
+  if (state.authenticated) {
+    syncLiveSubscription();
   }
 
   const savedAnchor = getSessionReadingAnchor(id);
@@ -3500,6 +3711,9 @@ async function loadWorkspaceFiles(cwd, sub = "", { preserveScroll = false, silen
     state.filesError = res.data?.error || wbCopy().filesOutsideRoots || "Access denied";
     state.filesLastLoadedAt = Date.now();
     patchRightPane();
+  }
+  if (state.authenticated) {
+    syncLiveSubscription();
   }
 }
 
@@ -4552,25 +4766,25 @@ function hasAnyActiveSession() {
 function scheduleAdaptiveBackupPoll() {
   clearTimeout(backupPollTimer);
   if (!state.authenticated || document.hidden) return;
-  const sseHealthy = Boolean(sseSource && sseSource.readyState === 1);
-  const intervalMs = !sseHealthy ? 3_500 : hasAnyActiveSession() ? 5_000 : 20_000;
+  const liveHealthy = isLiveTransportOpen();
+  const intervalMs = !liveHealthy ? 3_500 : hasAnyActiveSession() ? 5_000 : 20_000;
   backupPollTimer = setTimeout(() => {
     if (!state.authenticated || document.hidden) return;
-    void syncVisibleCockpitState({ reason: sseSource?.readyState === 1 ? "pulse" : "poll" });
+    void syncVisibleCockpitState({ reason: isLiveTransportOpen() ? "pulse" : "poll" });
   }, intervalMs);
 }
 
 async function syncVisibleCockpitState({ reason = "pulse" } = {}) {
   if (!state.authenticated || document.hidden) return;
   const now = Date.now();
-  const sseHealthy = Boolean(sseSource && sseSource.readyState === 1);
+  const liveHealthy = isLiveTransportOpen();
   const hasSelectedTimeline = Boolean(
     !state.selectedId ||
       (state.activeDetail?.id === state.selectedId &&
         Array.isArray(state.activeDetail.timeline) &&
         state.activeDetail.timeline.length > 0)
   );
-  if (reason === "pulse" && sseHealthy && !hasAnyActiveSession() && hasSelectedTimeline && now - lastListSyncAt < 12_000) {
+  if (reason === "pulse" && liveHealthy && !hasAnyActiveSession() && hasSelectedTimeline && now - lastListSyncAt < 18_000) {
     scheduleAdaptiveBackupPoll();
     return;
   }
@@ -4771,11 +4985,16 @@ function bindVisibilitySyncEngine() {
     if (document.hidden) {
       captureAndPersistActiveTimelineAnchor();
       persistActiveRightWorkspaceState();
-      stopSse();
+      scheduleLiveHeartbeat();
       return;
     }
     if (!state.authenticated) return;
-    startSse();
+    scheduleLiveHeartbeat();
+    if (!isLiveTransportOpen()) {
+      startLiveTransport();
+    } else if (liveMode === "ws") {
+      void measureWsPing(3500);
+    }
     void syncVisibleCockpitState({ reason: "resume" });
   });
   window.addEventListener("focus", () => {
@@ -4783,27 +5002,73 @@ function bindVisibilitySyncEngine() {
     const now = Date.now();
     if (now - lastFocusSyncAt < 2000) return;
     lastFocusSyncAt = now;
-    if (!sseSource || sseSource.readyState !== 1) {
-      startSse();
+    if (!isLiveTransportOpen()) {
+      startLiveTransport();
     }
     void syncVisibleCockpitState({ reason: "resume" });
   });
   window.addEventListener("online", () => {
-    if (!state.authenticated || document.hidden) return;
-    sseReconnectAttempts = 0;
-    startSse();
-    void syncVisibleCockpitState({ reason: "resume" });
+    state.netStats.online = true;
+    state.netStats.consecutiveFailures = 0;
+    if (!state.authenticated) return;
+    liveReconnectAttempts = 0;
+    if (!isLiveTransportOpen()) {
+      state.netStats.showOfflineAlert = false;
+      patchNetworkStatusPill();
+      startLiveTransport();
+    } else {
+      clearNetworkGraceAlert({ patch: true });
+      if (liveMode === "ws") void measureWsPing(3500);
+      else void measureHttpPing();
+    }
+    if (!document.hidden) {
+      void syncVisibleCockpitState({ reason: "resume" });
+    }
+  });
+  window.addEventListener("offline", () => {
+    state.netStats.online = false;
+    state.netStats.showOfflineAlert = true;
+    patchNetworkStatusPill();
   });
 }
 
-function buildSseStreamUrl() {
+function buildCurrentSubscriptionPayload({ forceCatchup = false } = {}) {
+  const sessionId = state.selectedId || "";
+  const sinceVersion =
+    sessionId && state.activeDetail?.id === sessionId ? String(state.activeDetail.version || "") : "";
+  const terminalId = state.activeShellId || "";
+  const workspaceCwd = getActiveWorkspaceCwd() || "";
+  const sinceShellSeq = terminalId ? Number(state.shellSeqById.get(terminalId) || 0) : undefined;
+  return {
+    sessionId,
+    sinceVersion,
+    terminalId,
+    workspaceCwd,
+    ...(sinceShellSeq !== undefined ? { sinceShellSeq } : {}),
+    ...(forceCatchup ? { forceCatchup: true } : {}),
+  };
+}
+
+function buildWsStreamUrl() {
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const qs = new URLSearchParams();
-  if (state.selectedId) {
-    qs.set("sessionId", state.selectedId);
-    const ver =
-      state.activeDetail?.id === state.selectedId ? String(state.activeDetail.version || "") : "";
-    if (ver) qs.set("version", ver);
-  }
+  const sub = buildCurrentSubscriptionPayload();
+  if (sub.sessionId) qs.set("sessionId", sub.sessionId);
+  if (sub.sinceVersion) qs.set("version", sub.sinceVersion);
+  if (sub.terminalId) qs.set("terminalId", sub.terminalId);
+  if (sub.workspaceCwd) qs.set("workspaceCwd", sub.workspaceCwd);
+  const suffix = qs.toString();
+  return `${proto}//${window.location.host}/api/ui/ws${suffix ? `?${suffix}` : ""}`;
+}
+
+function buildSseStreamUrl(clientId = "") {
+  const qs = new URLSearchParams();
+  if (clientId) qs.set("clientId", clientId);
+  const sub = buildCurrentSubscriptionPayload();
+  if (sub.sessionId) qs.set("sessionId", sub.sessionId);
+  if (sub.sinceVersion) qs.set("version", sub.sinceVersion);
+  if (sub.terminalId) qs.set("terminalId", sub.terminalId);
+  if (sub.workspaceCwd) qs.set("workspaceCwd", sub.workspaceCwd);
   const suffix = qs.toString();
   return suffix ? `/api/ui/stream?${suffix}` : "/api/ui/stream";
 }
@@ -4997,125 +5262,454 @@ function applySessionDelta(delta) {
   }
 }
 
-function scheduleSseReconnect() {
-  clearTimeout(sseReconnectTimer);
-  if (!state.authenticated || document.hidden) return;
-  const delay = Math.min(10_000, 1000 * Math.pow(2, Math.min(sseReconnectAttempts, 4)));
-  sseReconnectAttempts += 1;
-  sseReconnectTimer = setTimeout(() => {
-    sseReconnectTimer = null;
-    if (!state.authenticated || document.hidden) return;
-    startSse();
+function clearPendingWsPings() {
+  for (const [, entry] of pendingWsPings.entries()) {
+    clearTimeout(entry.timer);
+    try {
+      entry.resolve(null);
+    } catch {}
+  }
+  pendingWsPings.clear();
+}
+
+function scheduleLiveHeartbeat() {
+  clearTimeout(livePingTimer);
+  livePingTimer = null;
+  if (!state.authenticated || !isLiveTransportOpen()) return;
+  const intervalMs = document.hidden ? WS_HEARTBEAT_HIDDEN_MS : WS_HEARTBEAT_VISIBLE_MS;
+  livePingTimer = setTimeout(async () => {
+    livePingTimer = null;
+    if (!state.authenticated || !isLiveTransportOpen()) return;
+    if (liveMode === "ws") {
+      await measureWsPing(5000);
+    } else {
+      await measureHttpPing();
+    }
+    scheduleLiveHeartbeat();
+  }, intervalMs);
+}
+
+function scheduleLiveReconnect() {
+  clearTimeout(liveReconnectTimer);
+  if (!state.authenticated) return;
+  const stepIdx = Math.min(liveReconnectAttempts, RECONNECT_BACKOFF_STEPS_MS.length - 1);
+  const delay = RECONNECT_BACKOFF_STEPS_MS[stepIdx];
+  liveReconnectAttempts += 1;
+  liveReconnectTimer = setTimeout(() => {
+    liveReconnectTimer = null;
+    if (!state.authenticated) return;
+    startLiveTransport();
   }, delay);
 }
 
-function startSseWatchdog() {
-  clearInterval(sseWatchdogTimer);
-  sseWatchdogTimer = setInterval(() => {
+function startLiveWatchdog() {
+  clearInterval(liveWatchdogTimer);
+  liveWatchdogTimer = setInterval(() => {
     if (!state.authenticated || document.hidden) return;
-    const silentMs = Date.now() - sseLastMessageAt;
-    if (sseSource && sseSource.readyState === 1 && silentMs > 22_000) {
-      startSse();
-      void syncVisibleCockpitState({ reason: "sse_watchdog" });
+    const silentMs = Date.now() - liveLastMessageAt;
+    if (liveMode === "ws" && liveWs && liveWs.readyState === WebSocket.OPEN && silentMs > 30_000) {
+      void measureWsPing(3500);
+    } else if (liveMode === "sse" && liveSse && liveSse.readyState === 1 && silentMs > 32_000) {
+      void measureHttpPing().then((rtt) => {
+        if (rtt === null && liveMode === "sse") {
+          startSseFallback();
+          void syncVisibleCockpitState({ reason: "sse_watchdog" });
+        }
+      });
     }
-  }, 8_000);
+  }, 10_000);
 }
 
-function startSse() {
-  stopSse();
-  if (document.hidden || !state.authenticated) return;
+function syncLiveSubscription({ forceCatchup = false } = {}) {
+  if (!state.authenticated) return;
+  const payload = buildCurrentSubscriptionPayload({ forceCatchup });
+  const changed =
+    forceCatchup ||
+    payload.sessionId !== liveSubscribed.sessionId ||
+    payload.terminalId !== liveSubscribed.terminalId ||
+    payload.workspaceCwd !== liveSubscribed.workspaceCwd;
+  if (!changed) return;
+
+  if (liveMode === "ws" && liveWs && liveWs.readyState === WebSocket.OPEN) {
+    liveSubscribed = {
+      sessionId: payload.sessionId,
+      terminalId: payload.terminalId,
+      workspaceCwd: payload.workspaceCwd,
+    };
+    state.netStats.subscribeCount += 1;
+    syncNetMetricsSnapshot();
+    try {
+      liveWs.send(JSON.stringify({ type: "subscribe", ...payload }));
+    } catch {}
+    return;
+  }
+
+  if (liveMode === "sse" && liveSse && liveSse.readyState === 1 && state.transportClientId) {
+    liveSubscribed = {
+      sessionId: payload.sessionId,
+      terminalId: payload.terminalId,
+      workspaceCwd: payload.workspaceCwd,
+    };
+    state.netStats.subscribeCount += 1;
+    syncNetMetricsSnapshot();
+    void fetch("/api/ui/stream/subscribe", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clientId: state.transportClientId, ...payload }),
+    })
+      .then((res) => {
+        if (res.status === 404 && liveMode === "sse") {
+          startSseFallback();
+        }
+      })
+      .catch(() => {});
+    return;
+  }
+
+  if (!liveWs && !liveSse && !liveReconnectTimer) {
+    startLiveTransport();
+  }
+}
+
+async function handleLiveServerMessage(msg) {
+  if (!msg || typeof msg !== "object") return;
+  liveLastMessageAt = Date.now();
+
+  if (msg.type === "pong") {
+    const entry = msg.ts !== undefined && msg.ts !== null ? pendingWsPings.get(msg.ts) : null;
+    if (entry) {
+      clearTimeout(entry.timer);
+      pendingWsPings.delete(msg.ts);
+      const rtt = Math.max(1, Math.round(nowPerfMs() - entry.t0));
+      recordNetworkRtt(rtt);
+      entry.resolve(rtt);
+    }
+    return;
+  }
+
+  if (msg.type === "subscribed") {
+    liveSubscribed = {
+      sessionId: String(msg.sessionId || ""),
+      terminalId: String(msg.terminalId || ""),
+      workspaceCwd: String(msg.workspaceCwd || ""),
+    };
+    syncNetMetricsSnapshot();
+    return;
+  }
+
+  if (document.hidden && msg.type !== "auth_revoked") return;
+
+  if (msg.uiVersion && CLIENT_UI_VERSION && msg.uiVersion !== CLIENT_UI_VERSION) {
+    void checkUiVersionUpdate(msg.uiVersion);
+  }
+  if (msg.type === "connected") {
+    if (msg.clientId) state.transportClientId = String(msg.clientId);
+    if (msg.transport === "ws" || msg.transport === "sse") {
+      liveMode = msg.transport;
+      state.transportMode = msg.transport;
+      state.netStats.transportMode = msg.transport;
+    }
+    liveSubscribed = {
+      sessionId: String(msg.sessionId || ""),
+      terminalId: String(msg.terminalId || ""),
+      workspaceCwd: String(msg.workspaceCwd || ""),
+    };
+    liveReconnectAttempts = 0;
+    clearNetworkGraceAlert({ patch: true });
+    scheduleAdaptiveBackupPoll();
+    syncLiveSubscription();
+    if (state.selectedId && (!state.activeDetail || state.activeDetail.id !== state.selectedId)) {
+      void syncVisibleCockpitState({ reason: "sse_reconnect" });
+    }
+    return;
+  }
+  if (msg.type === "auth_revoked") {
+    state.authenticated = false;
+    stopLiveTransport();
+    window.location.reload();
+    return;
+  }
+  if (msg.type === "session_delta") {
+    applySessionDelta(msg);
+    return;
+  }
+  if (msg.type === "shell_output" || msg.type === "shell_exit" || msg.type === "shell_state") {
+    if (msg.type === "shell_output" && Array.isArray(msg.chunks) && msg.shellId === state.activeShellId) {
+      if (msg.shell) {
+        const idx = state.shells.findIndex((s) => s.id === msg.shellId);
+        if (idx >= 0) state.shells[idx] = msg.shell;
+        else state.shells.push(msg.shell);
+      }
+      const prev = msg.truncated ? [] : state.shellChunksById.get(msg.shellId) || [];
+      const prevSeq = Number(state.shellSeqById.get(msg.shellId) || 0);
+      const fresh = msg.chunks.filter((c) => Number(c?.seq || 0) > prevSeq || msg.truncated);
+      if (fresh.length > 0 || msg.truncated) {
+        state.shellChunksById.set(msg.shellId, [...prev, ...fresh].slice(-800));
+      }
+      if (Number.isFinite(Number(msg.seq))) {
+        state.shellSeqById.set(msg.shellId, Number(msg.seq));
+      }
+      if (state.rightPanelOpen && state.rightTab === "shell") {
+        patchShellViewportOnly();
+      }
+      return;
+    }
+    if (state.rightPanelOpen && state.rightTab === "shell") {
+      if (msg.type === "shell_state") {
+        await loadShellList({ autoSelect: true });
+        patchRightPane();
+      } else if (msg.shellId && msg.shellId === state.activeShellId) {
+        await fetchShellOutput(msg.shellId);
+      }
+    }
+    return;
+  }
+  const reason = msg.type === "pulse" ? "pulse" : "event";
+  await syncVisibleCockpitState({ reason });
+}
+
+function closeActiveSocketsOnly() {
+  clearPendingWsPings();
+  clearTimeout(livePingTimer);
+  livePingTimer = null;
+  if (liveWs) {
+    const oldWs = liveWs;
+    liveWs = null;
+    try {
+      oldWs.onopen = null;
+      oldWs.onmessage = null;
+      oldWs.onerror = null;
+      oldWs.onclose = null;
+      oldWs.close(1000);
+    } catch {}
+  }
+  if (liveSse) {
+    const oldSse = liveSse;
+    liveSse = null;
+    try {
+      oldSse.onopen = null;
+      oldSse.onmessage = null;
+      oldSse.onerror = null;
+      oldSse.close();
+    } catch {}
+  }
+}
+
+function connectWebSocket() {
+  closeActiveSocketsOnly();
+  if (!state.authenticated || !wsSupported) {
+    startSseFallback();
+    return;
+  }
+  liveMode = "ws";
+  state.transportMode = "ws";
+  state.netStats.transportMode = "ws";
+  state.transportState = liveHadConnectedOnce ? "reconnecting" : "connecting";
+  liveLastMessageAt = Date.now();
+  let openedThisAttempt = false;
+
   try {
-    sseSubscribedSessionId = state.selectedId || "";
-    sseLastMessageAt = Date.now();
-    state.sseState = sseHadConnectedOnce ? "reconnecting" : "connecting";
-    const src = new EventSource(buildSseStreamUrl(), { withCredentials: true });
-    sseSource = src;
-    src.onopen = () => {
-      if (sseSource !== src) return;
-      sseLastMessageAt = Date.now();
-      state.sseState = "open";
-      const wasReconnect = sseHadConnectedOnce;
-      sseHadConnectedOnce = true;
-      sseReconnectAttempts = 0;
-      clearTimeout(sseReconnectTimer);
-      sseReconnectTimer = null;
+    const sub = buildCurrentSubscriptionPayload();
+    liveSubscribed = {
+      sessionId: sub.sessionId,
+      terminalId: sub.terminalId,
+      workspaceCwd: sub.workspaceCwd,
+    };
+    const ws = new WebSocket(buildWsStreamUrl());
+    liveWs = ws;
+
+    ws.onopen = () => {
+      if (liveWs !== ws) return;
+      openedThisAttempt = true;
+      wsEverOpened = true;
+      wsConsecutiveOpenFailures = 0;
+      liveLastMessageAt = Date.now();
+      state.transportState = "open";
+      state.transportMode = "ws";
+      state.netStats.transportMode = "ws";
+      state.netStats.wsOpenCount += 1;
+      const wasReconnect = liveHadConnectedOnce;
+      liveHadConnectedOnce = true;
+      if (wasReconnect) state.netStats.reconnectCount += 1;
+      liveReconnectAttempts = 0;
+      clearTimeout(liveReconnectTimer);
+      liveReconnectTimer = null;
+      clearNetworkGraceAlert({ patch: false });
       patchNetworkStatusPill();
       scheduleAdaptiveBackupPoll();
-      if (wasReconnect) {
+      void measureWsPing(3500);
+      scheduleLiveHeartbeat();
+      syncLiveSubscription();
+      if (wasReconnect && !document.hidden) {
         void syncVisibleCockpitState({ reason: "sse_reconnect" });
       }
     };
-    src.onerror = () => {
-      if (sseSource !== src) return;
-      try { src.close(); } catch {}
-      sseSource = null;
-      state.sseState = "reconnecting";
-      patchNetworkStatusPill();
-      scheduleAdaptiveBackupPoll();
-      scheduleSseReconnect();
-    };
-    src.onmessage = async (ev) => {
-      if (sseSource !== src) return;
-      sseLastMessageAt = Date.now();
+
+    ws.onmessage = (ev) => {
+      if (liveWs !== ws) return;
       try {
-        if (document.hidden) return;
         const msg = JSON.parse(ev.data || "{}");
-        if (msg.uiVersion && CLIENT_UI_VERSION && msg.uiVersion !== CLIENT_UI_VERSION) {
-          void checkUiVersionUpdate(msg.uiVersion);
-        }
-        if (msg.type === "connected") {
-          sseReconnectAttempts = 0;
-          scheduleAdaptiveBackupPoll();
-          if (state.selectedId && (!state.activeDetail || state.activeDetail.id !== state.selectedId)) {
-            void syncVisibleCockpitState({ reason: "sse_reconnect" });
-          }
-          return;
-        }
-        if (msg.type === "auth_revoked") {
-          state.authenticated = false;
-          stopSse();
-          window.location.reload();
-          return;
-        }
-        if (msg.type === "session_delta") {
-          applySessionDelta(msg);
-          return;
-        }
-        if (msg.type === "shell_output" || msg.type === "shell_exit" || msg.type === "shell_state") {
-          if (state.rightPanelOpen && state.rightTab === "shell") {
-            if (msg.type === "shell_state") {
-              await loadShellList({ autoSelect: true });
-              patchRightPane();
-            } else if (msg.shellId && msg.shellId === state.activeShellId) {
-              await fetchShellOutput(msg.shellId);
-            }
-          }
-          return;
-        }
-        const reason = msg.type === "pulse" ? "pulse" : "event";
-        await syncVisibleCockpitState({ reason });
+        void handleLiveServerMessage(msg);
       } catch {}
     };
-    startSseWatchdog();
+
+    const handleWsDown = () => {
+      if (liveWs !== ws) return;
+      liveWs = null;
+      clearPendingWsPings();
+      clearTimeout(livePingTimer);
+      livePingTimer = null;
+
+      if (!openedThisAttempt && !wsEverOpened) {
+        wsSupported = false;
+        startSseFallback();
+        return;
+      }
+
+      if (!openedThisAttempt) {
+        wsConsecutiveOpenFailures += 1;
+        if (wsConsecutiveOpenFailures >= 3) {
+          startSseFallback();
+          return;
+        }
+      }
+
+      state.transportState = "reconnecting";
+      armNetworkGraceAlertTimer();
+      patchNetworkStatusPill();
+      scheduleAdaptiveBackupPoll();
+      scheduleLiveReconnect();
+    };
+
+    ws.onerror = () => {
+      // Wait for onclose when handshake closes; if still CONNECTING/CLOSED, handleWsDown handles fallback/retry.
+    };
+    ws.onclose = handleWsDown;
+    startLiveWatchdog();
   } catch {
-    scheduleSseReconnect();
+    if (!wsEverOpened) {
+      wsSupported = false;
+      startSseFallback();
+      return;
+    }
+    armNetworkGraceAlertTimer();
+    scheduleLiveReconnect();
   }
   scheduleAdaptiveBackupPoll();
 }
 
-function stopSse() {
+function startSseFallback() {
+  closeActiveSocketsOnly();
+  if (!state.authenticated) return;
+  try {
+    liveMode = "sse";
+    state.transportMode = "sse";
+    state.netStats.transportMode = "sse";
+    sseClientId = `sse_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    state.transportClientId = sseClientId;
+    const sub = buildCurrentSubscriptionPayload();
+    liveSubscribed = {
+      sessionId: sub.sessionId,
+      terminalId: sub.terminalId,
+      workspaceCwd: sub.workspaceCwd,
+    };
+    liveLastMessageAt = Date.now();
+    state.transportState = liveHadConnectedOnce ? "reconnecting" : "connecting";
+    let sseOpenedThisAttempt = false;
+    const src = new EventSource(buildSseStreamUrl(sseClientId), { withCredentials: true });
+    liveSse = src;
+
+    src.onopen = () => {
+      if (liveSse !== src) return;
+      sseOpenedThisAttempt = true;
+      liveLastMessageAt = Date.now();
+      state.transportState = "open";
+      state.transportMode = "sse";
+      state.netStats.transportMode = "sse";
+      state.netStats.sseOpenCount += 1;
+      const wasReconnect = liveHadConnectedOnce;
+      liveHadConnectedOnce = true;
+      if (wasReconnect) state.netStats.reconnectCount += 1;
+      liveReconnectAttempts = 0;
+      wsConsecutiveOpenFailures = 0;
+      clearTimeout(liveReconnectTimer);
+      liveReconnectTimer = null;
+      clearNetworkGraceAlert({ patch: false });
+      patchNetworkStatusPill();
+      scheduleAdaptiveBackupPoll();
+      void measureHttpPing();
+      scheduleLiveHeartbeat();
+      if (wasReconnect && !document.hidden) {
+        void syncVisibleCockpitState({ reason: "sse_reconnect" });
+      }
+    };
+
+    src.onerror = () => {
+      if (liveSse !== src) return;
+      try {
+        src.close();
+      } catch {}
+      liveSse = null;
+      clearTimeout(livePingTimer);
+      livePingTimer = null;
+      if (!sseOpenedThisAttempt && wsEverOpened && wsSupported) {
+        liveMode = "ws";
+        state.transportMode = "ws";
+        state.netStats.transportMode = "ws";
+      }
+      state.transportState = "reconnecting";
+      armNetworkGraceAlertTimer();
+      patchNetworkStatusPill();
+      scheduleAdaptiveBackupPoll();
+      scheduleLiveReconnect();
+    };
+
+    src.onmessage = (ev) => {
+      if (liveSse !== src) return;
+      try {
+        const msg = JSON.parse(ev.data || "{}");
+        void handleLiveServerMessage(msg);
+      } catch {}
+    };
+
+    startLiveWatchdog();
+  } catch {
+    armNetworkGraceAlertTimer();
+    scheduleLiveReconnect();
+  }
+  scheduleAdaptiveBackupPoll();
+}
+
+function startLiveTransport() {
+  if (!state.authenticated) return;
+  if (isLiveTransportOpen()) {
+    syncLiveSubscription();
+    return;
+  }
+  if (wsSupported && liveMode !== "sse") {
+    connectWebSocket();
+  } else {
+    startSseFallback();
+  }
+}
+
+function stopLiveTransport() {
   clearTimeout(backupPollTimer);
   backupPollTimer = null;
-  clearTimeout(sseReconnectTimer);
-  sseReconnectTimer = null;
-  clearInterval(sseWatchdogTimer);
-  sseWatchdogTimer = null;
-  sseSubscribedSessionId = "";
-  state.sseState = "idle";
-  if (sseSource) {
-    try { sseSource.close(); } catch {}
-    sseSource = null;
-  }
+  clearTimeout(liveReconnectTimer);
+  liveReconnectTimer = null;
+  clearInterval(liveWatchdogTimer);
+  liveWatchdogTimer = null;
+  clearTimeout(livePingTimer);
+  livePingTimer = null;
+  clearTimeout(graceAlertTimer);
+  graceAlertTimer = null;
+  liveSubscribed = { sessionId: "", terminalId: "", workspaceCwd: "" };
+  state.transportClientId = "";
+  state.transportState = "idle";
+  closeActiveSocketsOnly();
+  syncNetMetricsSnapshot();
 }
 
 function matchSessionProjectFilter(s, pf) {
@@ -7086,7 +7680,7 @@ function renderDetailHeaderInnerMarkup(detail) {
       </div>
     </div>
     <div class="detail-header-actions">
-      ${renderLinkRttPillMarkup("mobile-detail-rtt", "mobile-detail")}
+      ${renderNetAlertPillMarkup("detail-net-alert", "mobile-detail-net-alert")}
       ${stopBtnHtml}
       ${rightBtnHtml}
       ${
@@ -9670,10 +10264,10 @@ function render() {
             ].filter(Boolean);
             return `<a class="brand-code" href="${esc(info?.releaseUrl || "https://github.com/ssesweb/local-mcp/releases/latest")}" target="_blank" rel="noopener noreferrer" title="${esc(tipParts.join("\n"))}" style="color:var(--gold,#dfb053);text-decoration:none;">· v${esc(info?.latestVersion || "")} (${esc(stLabel)})</a>`;
           })()}
-          ${renderLinkRttPillMarkup("desktop-only-rtt", "desktop")}
+          ${renderDesktopNetBadgeMarkup()}
         </div>
         <div class="topbar-actions">
-          ${renderLinkRttPillMarkup("mobile-only-rtt", "mobile-list")}
+          ${renderNetAlertPillMarkup("topbar-net-alert", "topbar-net-alert")}
           ${
             state.capabilities?.agents
               ? `<button type="button" class="btn btn-gold" data-action="open-create">
@@ -9712,6 +10306,7 @@ function render() {
             ${
               state.mobileTopMenuOpen
                 ? `<div class="combo-popover topbar-more-popover" role="menu">
+                    ${renderMobileMoreNetCardMarkup()}
                     <button type="button" class="topbar-more-item" data-action="open-quota">
                       <span class="topbar-more-item-main">${ICONS.gauge}<span>${esc(UI_COPY.session.quotaBtn || "Quota")}</span></span>
                     </button>
@@ -10162,7 +10757,7 @@ document.addEventListener("click", async (e) => {
 
   const action = actionEl.dataset.action;
 
-  if (state.mobileTopMenuOpen && action !== "toggle-topbar-menu") {
+  if (state.mobileTopMenuOpen && action !== "toggle-topbar-menu" && action !== "probe-link-rtt") {
     state.mobileTopMenuOpen = false;
   }
   if (state.rttPopoverOpen && action !== "toggle-rtt-popover" && action !== "probe-link-rtt") {
@@ -10277,6 +10872,7 @@ document.addEventListener("click", async (e) => {
     localStorage.setItem("lmcp_ui_right_tab", tab);
     patchRightPane();
     await syncRightPanelForSession();
+    syncLiveSubscription();
     if (tab === "shell") {
       focusShellTerminalInput();
     }
@@ -11131,6 +11727,7 @@ document.addEventListener("click", async (e) => {
 
   if (action === "shell-new") {
     await openNewShell();
+    syncLiveSubscription();
     return;
   }
 
@@ -11139,6 +11736,7 @@ document.addEventListener("click", async (e) => {
     if (!sid) return;
     state.activeShellId = sid;
     state.shellCompletions = null;
+    syncLiveSubscription();
     await fetchShellOutput(sid, { full: !state.shellChunksById.has(sid) });
     patchRightPane();
     focusShellTerminalInput();
@@ -11202,6 +11800,7 @@ document.addEventListener("click", async (e) => {
     state.shellCompletions = null;
     state.shells = state.shells.filter((s) => s.id !== closingId);
     state.activeShellId = state.shells[0]?.id || "";
+    syncLiveSubscription();
     patchRightPane();
     return;
   }
@@ -11240,7 +11839,7 @@ document.addEventListener("click", async (e) => {
 
   if (action === "logout") {
     await apiFetch("/api/ui/logout", { method: "POST" });
-    stopSse();
+    stopLiveTransport();
     abortOlderLoad();
     detailCache.clear();
     markdownHtmlCache.clear();
