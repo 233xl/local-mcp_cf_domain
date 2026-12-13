@@ -561,11 +561,14 @@ httpServer.on("error", (err) => {
 
 httpServer.listen(config.state.port, config.state.host, () => {
   console.log("LocalMCP ready.");
-  warmFastSearchIndex({
-    artifactDir: config.state.artifactDir,
-    allowedRoots: config.state.allowedRoots,
-  });
-  void agentHub.quotaService?.warm?.();
+  const warmTimer = setTimeout(() => {
+    warmFastSearchIndex({
+      artifactDir: config.state.artifactDir,
+      allowedRoots: config.state.allowedRoots,
+    });
+    void agentHub.quotaService?.warm?.();
+  }, 50);
+  warmTimer.unref?.();
 });
 
 const shutdown = () => {

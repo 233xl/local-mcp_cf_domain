@@ -26,13 +26,20 @@ import {
 } from "./workflow-presets.js";
 import { deliverEngineInboxMessage, readArmedEngineSession } from "./zcode-inbox.js";
 import {
+  scanAccioSessions,
   scanAntigravitySessions,
   scanClaudeSessions,
   scanCodexSessions,
+  scanCoPawSessions,
   scanDshSessions,
+  scanFactorySessions,
   scanGeminiSessions,
+  scanHermesSessions,
+  scanMoonClawSessions,
+  scanOpenClawSessions,
   scanOpenCodeSessions,
   scanPiSessions,
+  scanQoderSessions,
   scanSessionIdsByEngine,
   scanWorkBuddySessions,
   scanZCodeSessions,
@@ -45,6 +52,29 @@ const ENGINE_ALIASES = new Map([
   ["windsurf", "windsurf"],
   ["zcode", "zcode"],
   ["pi", "pi"],
+  ["accio", "accio"],
+  ["ali-accio", "accio"],
+  ["alibaba-accio", "accio"],
+  ["factory", "factory-droid"],
+  ["factory-desktop", "factory-droid"],
+  ["moltbot", "openclaw"],
+  ["clawdbot", "openclaw"],
+  ["moonsuite", "moonclaw"],
+  ["mooncode", "moonclaw"],
+  ["autoclaw", "autoclaw"],
+  ["qclaw", "qclaw"],
+  ["lobsterai", "lobsterai"],
+  ["easyclaw", "easyclaw"],
+  ["maxclaw", "maxclaw"],
+  ["kimiclaw", "kimiclaw"],
+  ["arkclaw", "arkclaw"],
+  ["cherrystudio", "cherrystudio"],
+  ["cherry-studio", "cherrystudio"],
+  ["grokbot", "grokbot"],
+  ["grok-bot", "grokbot"],
+  ["roo", "roo"],
+  ["roo-code", "roo"],
+  ["openhands", "openhands"],
 ]);
 
 const ENGINE_NAMES = new Set(ENGINE_ALIASES.values());
@@ -1346,7 +1376,7 @@ export class AgentHub {
 
     const baseEngines = this.probeEngines({ force: refreshJobs.length > 0 });
     const quotaMap = this.quotaService
-      ? await this.quotaService.getCompactQuotaMap({ maxWaitMs: this.quotaWaitMs }).catch(() => new Map())
+      ? await this.quotaService.getCompactQuotaMap({ maxWaitMs: this.quotaWaitMs, probes: baseEngines }).catch(() => new Map())
       : new Map();
     const engines = baseEngines.map((p) => {
       const q = quotaMap.get(p.engine) || {
@@ -1440,6 +1470,13 @@ export class AgentHub {
         ["zcode", scanZCodeSessions],
         ["workbuddy", scanWorkBuddySessions],
         ["gemini", scanGeminiSessions],
+        ["accio", scanAccioSessions],
+        ["factory-droid", scanFactorySessions],
+        ["hermes", scanHermesSessions],
+        ["openclaw", scanOpenClawSessions],
+        ["moonclaw", scanMoonClawSessions],
+        ["qoder", scanQoderSessions],
+        ["copaw", scanCoPawSessions],
       ];
       for (const [engName, scanner] of scannerByEngine) {
         if (!wantEngine(engName)) continue;

@@ -958,6 +958,66 @@ export function getEngineModelCatalogSync({ homeDir = os.homedir(), env = proces
     workbuddy: discoverWorkBuddyCatalog(homeDir),
   };
 
+  const facSettings = readJsonSafe(path.join(homeDir, ".factory", "settings.json"));
+  const facDefaultModel = String(facSettings?.model || facSettings?.defaultModel || "").trim();
+  if (facDefaultModel || probeMap.has("factory-droid") || existsSync(path.join(homeDir, ".factory"))) {
+    catalog["factory-droid"] = {
+      engine: "factory-droid",
+      defaultModel: facDefaultModel,
+      defaultEffort: normalizeEffortToken(facSettings?.reasoningEffort || ""),
+      models: facDefaultModel ? [{ id: facDefaultModel, label: facDefaultModel }] : [],
+      efforts: ["low", "medium", "high"],
+      supportsEffort: true,
+      effortType: "effort",
+    };
+  }
+
+  for (const ocDir of [".openclaw", ".moltbot", ".clawdbot"]) {
+    const base = path.join(homeDir, ocDir);
+    if (!existsSync(base)) continue;
+    const cfg =
+      readJsonSafe(path.join(base, "openclaw.json")) ||
+      readJsonSafe(path.join(base, "moltbot.json")) ||
+      readJsonSafe(path.join(base, "clawdbot.json")) ||
+      {};
+    const defModel = String(
+      cfg?.agents?.defaults?.model?.primary || cfg?.agents?.defaults?.model || cfg?.model || ""
+    ).trim();
+    if (defModel || probeMap.has("openclaw")) {
+      catalog.openclaw = {
+        engine: "openclaw",
+        defaultModel: defModel,
+        defaultEffort: "",
+        models: defModel ? [{ id: defModel, label: defModel }] : [],
+        efforts: [],
+        supportsEffort: false,
+        effortType: "none",
+      };
+      break;
+    }
+  }
+
+  if (existsSync(path.join(homeDir, ".hermes")) || probeMap.has("hermes")) {
+    let hermesModel = "";
+    try {
+      const yamlPath = path.join(homeDir, ".hermes", "config.yaml");
+      if (existsSync(yamlPath)) {
+        const raw = readFileSync(yamlPath, "utf8");
+        const m = raw.match(/^\s*default\s*:\s*["']?([^"'\r\n#]+)["']?/m) || raw.match(/^\s*model\s*:\s*["']?([^"'\r\n#]+)["']?/m);
+        if (m) hermesModel = m[1].trim();
+      }
+    } catch {}
+    catalog.hermes = {
+      engine: "hermes",
+      defaultModel: hermesModel,
+      defaultEffort: "",
+      models: hermesModel ? [{ id: hermesModel, label: hermesModel }] : [],
+      efforts: [],
+      supportsEffort: false,
+      effortType: "none",
+    };
+  }
+
   for (const p of Array.isArray(probes) ? probes : []) {
     if (!catalog[p.engine]) {
       catalog[p.engine] = {

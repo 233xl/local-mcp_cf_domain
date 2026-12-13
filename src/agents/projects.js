@@ -9,6 +9,8 @@ import { promisify } from "node:util";
 import {
   discoverOpenCodeLocations,
 } from "./embedded-runtimes.js";
+import { scanAccioWorkspaces } from "../ui/sessions/accio.js";
+import { scanFactoryWorkspaces } from "../ui/sessions/factory.js";
 import {
   isDriveOrFilesystemRoot,
   isNoiseProjectPath,
@@ -921,6 +923,16 @@ export function discoverAgentProjects({
   }
   for (const item of readIdeWorkspaceStorageEntries("Windsurf", { homeDir, env })) {
     addRecord(item.path, { engine: "windsurf", source: "windsurf_workspace", updatedAtMs: item.updatedAtMs });
+  }
+  for (const wsPath of scanAccioWorkspaces(homeDir)) {
+    addRecord(wsPath, { engine: "accio", source: "accio_workspace", updatedAtMs: 0 });
+  }
+  for (const wsPath of scanFactoryWorkspaces(homeDir)) {
+    addRecord(wsPath, { engine: "factory-droid", source: "factory_session_index", updatedAtMs: 0 });
+  }
+  const openClawDefaultWs = path.join(homeDir, ".openclaw", "workspace");
+  if (existsSync(openClawDefaultWs)) {
+    addRecord(openClawDefaultWs, { engine: "openclaw", source: "openclaw_workspace", updatedAtMs: 0 });
   }
 
   for (const regItem of readLocalMcpProjectRegistry({ registryDir, env, homeDir })) {

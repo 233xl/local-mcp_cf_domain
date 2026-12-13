@@ -20,7 +20,17 @@ const BIN_NAME_TO_ENGINE = Object.freeze({
   "cursor-agent": "cursor",
   "kiro-cli": "kiro",
   qodercli: "qoder",
+  qoder: "qoder",
   cline: "cline",
+  kilo: "kilo",
+  droid: "factory-droid",
+  hermes: "hermes",
+  "hermes-acp": "hermes",
+  openclaw: "openclaw",
+  moltbot: "openclaw",
+  clawdbot: "openclaw",
+  moonclaw: "moonclaw",
+  copaw: "copaw",
   auggie: "auggie",
   copilot: "github-copilot-cli",
   agy: "antigravity",
@@ -41,8 +51,16 @@ const ENGINE_SELF_APP_PATTERN = Object.freeze({
   "qwen-code": /^qwen(?:\s*code)?$/i,
   pi: /^pi$/i,
   kiro: /^kiro$/i,
-  qoder: /^qoder$/i,
+  qoder: /^qoder(?:\s+(?:ide|cli))?$/i,
   cline: /^cline$/i,
+  kilo: /^kilo(?:\s*code)?$/i,
+  "factory-droid": /^factory(?:\s+(?:droid|desktop))?$/i,
+  hermes: /^hermes(?:\s+agent)?$/i,
+  openclaw: /^(?:openclaw|moltbot|clawdbot)$/i,
+  moonclaw: /^moon\s*claw$/i,
+  copaw: /^copaw$/i,
+  accio: /^accio$/i,
+  traecli: /^trae(?:\s+solo)?(?:\s+cn)?$/i,
   auggie: /^auggie$/i,
 });
 
@@ -190,6 +208,18 @@ export function resolvePlatformEnvDirs({ platform = PLATFORM, home = os.homedir(
       if (localAppData) {
         pushAppRoot(path.join(localAppData, "Programs"));
         pushAppRoot(localAppData);
+        const packagesRoot = path.join(localAppData, "Packages");
+        if (existsSync(packagesRoot)) {
+          try {
+            for (const pkg of readdirSync(packagesRoot, { withFileTypes: true })) {
+              if (!pkg.isDirectory()) continue;
+              const localCacheLocal = path.join(packagesRoot, pkg.name, "LocalCache", "Local");
+              if (existsSync(localCacheLocal)) {
+                pushAppRoot(localCacheLocal);
+              }
+            }
+          } catch {}
+        }
       }
       for (const pf of programFilesRoots) {
         pushAppRoot(pf);
@@ -470,6 +500,28 @@ function buildHostExecutableIndex({ platform = PLATFORM, appRoots = [], existsSy
         scanResourceRoot(path.join(appDir, "resources"), meta);
         indexHostAppSubdir(indexMap, path.join(appDir, "sidecar"), meta);
         indexHostAppSubdir(indexMap, path.join(appDir, "bin"), meta);
+        // Support Squirrel `app-*` and versioned `versions/*` layouts (e.g. Factory `app-0.201.0`, Accio `versions/0.39.2`).
+        const appChildren = listDirEntriesSafe(appDir, readdirSyncFn);
+        const squirrelDirs = appChildren
+          .map((c) => String(c?.name || c || "").trim())
+          .filter((n) => /^app-\d/i.test(n))
+          .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+        for (const sqName of squirrelDirs) {
+          scanResourceRoot(path.join(appDir, sqName, "resources"), meta);
+        }
+        for (const child of appChildren) {
+          const childName = String(child?.name || child || "").trim();
+          if (childName && childName.toLowerCase() === "versions") {
+            const verRoot = path.join(appDir, childName);
+            const verNames = listDirEntriesSafe(verRoot, readdirSyncFn)
+              .map((v) => String(v?.name || v || "").trim())
+              .filter(Boolean)
+              .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+            if (verNames[0]) {
+              scanResourceRoot(path.join(verRoot, verNames[0], "resources"), meta);
+            }
+          }
+        }
       } else {
         scanResourceRoot(path.join(appDir, "resources"), meta);
         indexHostAppSubdir(indexMap, path.join(appDir, "sidecar"), meta);

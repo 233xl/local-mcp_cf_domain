@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { resolveRuntimeLocale } from "../ui/copy.js";
+import { scanAgentEcosystem } from "../agents/ecosystem-discovery.js";
 import { TOOL_CATALOG, getMeshTargetMap, resolveCatalogParentDir, resolveCatalogSkillDir } from "./tool-catalog.js";
 
 export const MESH_SKILL_NAME = "localmcp-mesh";
@@ -1492,6 +1493,45 @@ export function autoSyncMesh(dir = "", home = os.homedir(), detectedEngines = ne
     const realDest = fs.realpathSync(dest);
     const realDestParent = path.dirname(realDest);
 
+    const recordLinkedId = (id) => {
+      if (id && !linkedIds.includes(id)) linkedIds.push(id);
+    };
+
+    const syncTargetSkillDir = (skillDir, id, { ensureDir = false, recordErrors = false } = {}) => {
+      try {
+        if (ensureDir) fs.mkdirSync(skillDir, { recursive: true });
+        if (same(skillDir, realDestParent)) {
+          recordLinkedId(id);
+          return;
+        }
+        const link = path.join(skillDir, name);
+        const linkStat = stat(link);
+        if (linkStat?.isSymbolicLink()) {
+          if (fs.existsSync(link) && same(link, realDest)) {
+            recordLinkedId(id);
+            return;
+          }
+          if (!fs.existsSync(link)) fs.unlinkSync(link);
+          else return;
+        } else if (linkStat) {
+          if (owned(link)) {
+            if (linkStat.isDirectory()) {
+              const renderedFiles = buildMeshSkillFiles(locale, { skillDir: link, runtimeSummary });
+              writeManagedMeshFiles(link, renderedFiles, null, true);
+            }
+            recordLinkedId(id);
+          }
+          return;
+        }
+        fs.symlinkSync(realDest, link, process.platform === "win32" ? "junction" : "dir");
+        recordLinkedId(id);
+      } catch (err) {
+        if (recordErrors) {
+          errors.push({ id, error: err instanceof Error ? err.message : String(err) });
+        }
+      }
+    };
+
     for (const entry of TOOL_CATALOG) {
       if (!entry.meshTarget) continue;
       const parentDir = resolveCatalogParentDir(entry, home);
@@ -1501,41 +1541,23 @@ export function autoSyncMesh(dir = "", home = os.homedir(), detectedEngines = ne
         fs.existsSync(skillDir) ||
         Boolean(entry.engine && detectedEngines?.has?.(entry.engine));
       if (!isInstalled) continue;
-
-      try {
-        fs.mkdirSync(skillDir, { recursive: true });
-        if (same(skillDir, realDestParent)) {
-          linkedIds.push(entry.id);
-          continue;
-        }
-        const link = path.join(skillDir, name);
-        const linkStat = stat(link);
-        if (linkStat?.isSymbolicLink()) {
-          if (fs.existsSync(link) && same(link, realDest)) {
-            linkedIds.push(entry.id);
-            continue;
-          }
-          if (!fs.existsSync(link)) {
-            fs.unlinkSync(link);
-          } else {
-            continue;
-          }
-        } else if (linkStat) {
-          if (owned(link)) {
-            if (linkStat.isDirectory()) {
-              const renderedFiles = buildMeshSkillFiles(locale, { skillDir: link, runtimeSummary });
-              writeManagedMeshFiles(link, renderedFiles, null, true);
-            }
-            linkedIds.push(entry.id);
-          }
-          continue;
-        }
-        fs.symlinkSync(realDest, link, process.platform === "win32" ? "junction" : "dir");
-        linkedIds.push(entry.id);
-      } catch (err) {
-        errors.push({ id: entry.id, error: err instanceof Error ? err.message : String(err) });
-      }
+      syncTargetSkillDir(skillDir, entry.id, { ensureDir: true, recordErrors: true });
     }
+
+    try {
+      const coveredDirs = new Set(
+        TOOL_CATALOG.map((e) => normalizeDedupKey(resolveCatalogSkillDir(e, home)))
+      );
+      coveredDirs.add(normalizeDedupKey(realDestParent));
+      const eco = scanAgentEcosystem({ home });
+      for (const sk of eco.dynamicSkills || []) {
+        if (!sk?.dir || !fs.existsSync(sk.dir)) continue;
+        const dirKey = normalizeDedupKey(sk.dir);
+        if (coveredDirs.has(dirKey)) continue;
+        coveredDirs.add(dirKey);
+        syncTargetSkillDir(sk.dir, sk.engine, { ensureDir: false, recordErrors: false });
+      }
+    } catch {}
 
     return {
       ok: true,
@@ -1558,6 +1580,12 @@ export function cleanupOwnedMeshEverywhere(dir = "", home = os.homedir()) {
     path.resolve(dir || path.join(home, ".agents", "skills")),
     ...TOOL_CATALOG.map((entry) => resolveCatalogSkillDir(entry, home)),
   ]);
+  try {
+    const eco = scanAgentEcosystem({ home });
+    for (const sk of eco.dynamicSkills || []) {
+      if (sk?.dir) candidateSkillDirs.add(path.resolve(sk.dir));
+    }
+  } catch {}
 
   const realPrimaryCandidate = (() => {
     const p = primary(dir, home);
@@ -1618,6 +1646,26 @@ const COMMON_SKILL_REL_DIRS = [
   [".zcode", "skills"],
   [".workbuddy", "skills"],
   [".config", "opencode", "skills"],
+  [".factory", "skills"],
+  [".openclaw", "skills"],
+  [".openclaw", "workspace", "skills"],
+  [".moltbot", "skills"],
+  [".clawdbot", "skills"],
+  [".hermes", "skills"],
+  [".moonsuite", "products", "moonclaw", "skills"],
+  [".accio", "skills"],
+  [".qoder", "skills"],
+  [".copaw", "skills"],
+  [".trae", "skills"],
+  [".trae-cn", "skills"],
+  [".kiro", "skills"],
+  [".cline", "skills"],
+  [".roo", "skills"],
+  [".kilocode", "skills"],
+  [".openhands", "skills"],
+  [".continue", "skills"],
+  [".copilot", "skills"],
+  [".junie", "skills"],
 ];
 
 const MANAGED_MARKER_PREFIX = "<!-- localmcp-managed:";
@@ -1695,6 +1743,12 @@ export function cleanupAllManagedSkillsEverywhere(primarySkillDir = "", homedir 
   for (const rel of COMMON_SKILL_REL_DIRS) {
     addDir(path.join(homedir, ...rel));
   }
+  try {
+    const eco = scanAgentEcosystem({ home: homedir });
+    for (const sk of eco.dynamicSkills || []) {
+      if (sk?.dir) addDir(sk.dir);
+    }
+  } catch {}
 
   const candidateSkillDirs = Array.from(candidateMap.values());
   const removedPaths = [];
