@@ -484,7 +484,7 @@ with sync_playwright() as p:
     }""")
     assert pop_bounds["count"] == 1 and pop_bounds["hasCard"], f"Expected single ... menu with net card, got {pop_bounds}"
     assert not pop_bounds["hasGoldProbe"] and pop_bounds["orderOk"], f"Menu hierarchy/quiet CTA violation: {pop_bounds}"
-    assert pop_bounds["protoText"] == "WebSocket 直连", f"Expected full concise ZH label, got {pop_bounds}"
+    assert pop_bounds["protoText"] == "本机直连", f"Expected full concise ZH label, got {pop_bounds}"
     assert not (pop_bounds["protoClipped"] or pop_bounds["labelClipped"] or pop_bounds["cardClipped"] or pop_bounds["popClipped"]), f"Menu clipped: {pop_bounds}"
     assert 0 <= pop_bounds["left"] and pop_bounds["right"] <= pop_bounds["vw"], f"More menu out of bounds: {pop_bounds}"
     page.wait_for_selector('.topbar-more-net-card [data-action="probe-link-rtt"]:not([disabled])', timeout=4000)

@@ -10,7 +10,7 @@ export function htmlEscape(value) {
     .replaceAll("'", "&#39;");
 }
 
-export function extractCredentialFromInput(rawInput) {
+function extractEmbeddedCredential(rawInput) {
   const trimmed = String(rawInput ?? "").trim();
   if (!trimmed) return "";
   if (
@@ -20,7 +20,7 @@ export function extractCredentialFromInput(rawInput) {
   ) {
     try {
       const parsed = new URL(
-        trimmed.startsWith("http") ? trimmed : `https://local.invalid/${trimmed.replace(/^\/+/, "")}`
+        /^https?:\/\//i.test(trimmed) ? trimmed : `https://local.invalid/${trimmed.replace(/^\/+/, "")}`
       );
       const fromQuery =
         parsed.searchParams.get("secret-key") ||
@@ -47,7 +47,68 @@ export function extractCredentialFromInput(rawInput) {
       }
     }
   }
-  return trimmed;
+  return "";
+}
+
+export function sanitizeSessionRedirectPath(rawPath) {
+  const trimmed = String(rawPath ?? "").trim();
+  if (!trimmed || /[\r\n\0\\]/.test(trimmed) || trimmed.startsWith("//")) return "";
+  try {
+    const parsed = new URL(trimmed, "https://local.invalid");
+    if (parsed.origin !== "https://local.invalid") return "";
+    if (!/^\/remote\/chat(?:\/|$)/i.test(parsed.pathname) || parsed.pathname.startsWith("//")) return "";
+    parsed.searchParams.delete("secret-key");
+    parsed.searchParams.delete("secret_key");
+    parsed.searchParams.delete("key");
+    return `${parsed.pathname}${parsed.search}`;
+  } catch {
+    return "";
+  }
+}
+
+export function extractSessionDeepLinkTarget(rawInput) {
+  const trimmed = String(rawInput ?? "").trim();
+  if (!trimmed) return "";
+  let candidate = "";
+  if (/^https?:\/\//i.test(trimmed)) {
+    candidate = trimmed.split(/\s+/)[0];
+  } else if (/^\/remote\/chat(?:\/|[?#]|$)/i.test(trimmed)) {
+    candidate = trimmed.split(/\s+/)[0];
+  } else {
+    const embeddedUrl = trimmed.match(/https?:\/\/[^\s"'<>]+\/remote\/chat(?:\/[^\s"'<>]*)?/i);
+    if (embeddedUrl && embeddedUrl[0]) {
+      candidate = embeddedUrl[0].replace(/[),.;!?]+$/, "");
+    }
+  }
+  if (!candidate) return "";
+  try {
+    const parsed = /^https?:\/\//i.test(candidate)
+      ? new URL(candidate)
+      : new URL(candidate, "https://local.invalid");
+    return sanitizeSessionRedirectPath(`${parsed.pathname}${parsed.search}`);
+  } catch {
+    return "";
+  }
+}
+
+export function analyzeAuthInput(rawInput) {
+  const trimmed = String(rawInput ?? "").trim();
+  if (!trimmed) return { kind: "empty", key: "", targetPath: "" };
+  const embeddedKey = extractEmbeddedCredential(trimmed);
+  const targetPath = extractSessionDeepLinkTarget(trimmed);
+  if (embeddedKey) {
+    return { kind: "credential_url", key: embeddedKey, targetPath };
+  }
+  if (targetPath) {
+    return { kind: "session_link_without_key", key: "", targetPath };
+  }
+  return { kind: "credential", key: trimmed, targetPath: "" };
+}
+
+export function extractCredentialFromInput(rawInput) {
+  const trimmed = String(rawInput ?? "").trim();
+  if (!trimmed) return "";
+  return extractEmbeddedCredential(trimmed) || trimmed;
 }
 
 const OAUTH_I18N = {
@@ -140,6 +201,7 @@ const UI_I18N = {
     submittingBtn: "验证中...",
     errorKey: "密钥不正确，请核对后重试",
     errorPin: "密钥不正确，请核对后重试",
+    sessionLinkHint: "已识别目标会话链接（该链接不含密钥），请粘贴桌面端『复制连接地址』或纯访问密钥以继续跳转",
     targetLabel: "目标设备",
     deviceIdLabel: "设备 ID",
     step1Pre: "打开本地智控「01 接入」，点击",
@@ -173,6 +235,7 @@ const UI_I18N = {
     submittingBtn: "Verifying...",
     errorKey: "Invalid secret key, please check and try again",
     errorPin: "Invalid secret key, please check and try again",
+    sessionLinkHint: "Session link detected (no access key included). Paste \"Copy Connector URL\" from LocalMCP desktop or your access key to continue.",
     targetLabel: "Target host",
     deviceIdLabel: "Device ID",
     step1Pre: "Open LocalMCP \"01 Connect\" and click",
@@ -206,6 +269,7 @@ const UI_I18N = {
     submittingBtn: "確認中...",
     errorKey: "アクセスキーが正しくありません。確認して再試行してください",
     errorPin: "アクセスキーが正しくありません。確認して再試行してください",
+    sessionLinkHint: "セッションリンクを検出しました（キー未含）。デスクトップの「接続URLをコピー」またはアクセスキーを貼り付けて続行してください。",
     targetLabel: "接続先ホスト",
     deviceIdLabel: "デバイス ID",
     step1Pre: "LocalMCP の「01 接続」を開き、クリック：",
@@ -223,6 +287,11 @@ const UI_I18N = {
     themeSwitchTip: "外観: {current}（クリックで{next}へ切替）",
   },
 };
+
+export function getAuthSessionLinkHint(lang = "zh") {
+  const dict = UI_I18N[lang] || UI_I18N.zh;
+  return dict.sessionLinkHint;
+}
 
 export function detectAuthPageLanguage(req, explicitLang, uiLanguage) {
   const norm = (v) => {
@@ -755,10 +824,16 @@ export function renderAuthPageHtml({
       margin-top: 10px;
       padding: 9px 11px;
       border-left: 2px solid var(--err);
+      border-radius: 2px;
       background: var(--err-bg);
       color: var(--err);
       font-size: 13px;
       line-height: 1.45;
+    }
+    .err-box.is-info {
+      border-left-color: var(--accent);
+      background: rgba(224, 172, 66, 0.12);
+      color: var(--fg);
     }
     .err-box[hidden] {
       display: none;
@@ -925,17 +1000,96 @@ export function renderAuthPageHtml({
       var revealed = false;
       var submitting = false;
       var customErrText = "";
+      var noticeKind = META.hasError ? "error" : "";
+      var REDIRECT_STORAGE_KEY = "lmcp_auth_next_path";
+      var pendingRedirectTarget = "";
+
+      function sanitizeRedirectPath(rawPath) {
+        var s = String(rawPath || "").trim();
+        if (!s || /[\\r\\n\\0\\\\]/.test(s) || s.indexOf("//") === 0) return "";
+        try {
+          var u = new URL(s, "https://local.invalid");
+          if (u.origin !== "https://local.invalid") return "";
+          if (!/^\\/remote\\/chat(?:\\/|$)/i.test(u.pathname) || u.pathname.indexOf("//") === 0) return "";
+          u.searchParams.delete("secret-key");
+          u.searchParams.delete("secret_key");
+          u.searchParams.delete("key");
+          return u.pathname + u.search;
+        } catch (_) {
+          return "";
+        }
+      }
+
+      function savePendingRedirect(path) {
+        var safe = sanitizeRedirectPath(path);
+        if (!safe) return "";
+        pendingRedirectTarget = safe;
+        try { sessionStorage.setItem(REDIRECT_STORAGE_KEY, safe); } catch (_) {}
+        return safe;
+      }
+
+      function readPendingRedirect() {
+        if (pendingRedirectTarget) return sanitizeRedirectPath(pendingRedirectTarget);
+        try {
+          return sanitizeRedirectPath(sessionStorage.getItem(REDIRECT_STORAGE_KEY) || "");
+        } catch (_) {
+          return "";
+        }
+      }
+
+      function clearPendingRedirect() {
+        pendingRedirectTarget = "";
+        try { sessionStorage.removeItem(REDIRECT_STORAGE_KEY); } catch (_) {}
+      }
+
+      function extractSessionLinkPath(val) {
+        var s = String(val || "").trim();
+        if (!s) return "";
+        var candidate = "";
+        if (/^https?:\\/\\//i.test(s)) {
+          candidate = s.split(/\\s+/)[0];
+        } else if (/^\\/remote\\/chat(?:\\/|[?#]|$)/i.test(s)) {
+          candidate = s.split(/\\s+/)[0];
+        } else {
+          var m = s.match(/https?:\\/\\/[^\\s"'<>]+\\/remote\\/chat(?:\\/[^\\s"'<>]*)?/i);
+          if (m && m[0]) candidate = m[0].replace(/[),.;!?]+$/, "");
+        }
+        if (!candidate) return "";
+        try {
+          var u = /^https?:\\/\\//i.test(candidate) ? new URL(candidate) : new URL(candidate, "https://local.invalid");
+          return sanitizeRedirectPath(u.pathname + u.search);
+        } catch (_) {
+          return "";
+        }
+      }
+
+      function extractEmbeddedKey(val) {
+        var s = String(val || "").trim();
+        if (!s) return "";
+        if (/^https?:\\/\\//i.test(s) || /(?:^|[?&#])(?:secret-key|secret_key|key|k)=/i.test(s) || s.indexOf("secret-key=") !== -1) {
+          try {
+            var u = new URL(/^https?:\\/\\//i.test(s) ? s : "https://local.invalid/" + s.replace(/^\\/+/, ""));
+            var qk = u.searchParams.get("secret-key") || u.searchParams.get("secret_key") || u.searchParams.get("key");
+            if (qk && qk.trim()) return qk.trim();
+            if (u.hash && u.hash.charAt(0) === "#") {
+              var hp = new URLSearchParams(u.hash.slice(1));
+              var hk = hp.get("k") || hp.get("secret-key") || hp.get("key");
+              if (hk && hk.trim()) return hk.trim();
+            }
+          } catch (_) {
+            var m = s.match(/(?:^|[?&#])(?:secret-key|secret_key|key|k)=([^&#\\s]+)/i);
+            if (m && m[1]) {
+              try { return decodeURIComponent(m[1]).trim(); } catch (__) { return m[1].trim(); }
+            }
+          }
+        }
+        return "";
+      }
 
       function extractKey(val) {
         var s = String(val || "").trim();
         if (!s) return s;
-        if (/^https?:\\/\\//i.test(s) || /(?:^|[?&#])(?:secret-key|secret_key|key|k)=/i.test(s) || s.indexOf("secret-key=") !== -1) {
-          var m = s.match(/(?:^|[?&#])(?:secret-key|secret_key|key|k)=([^&#\\s]+)/i);
-          if (m && m[1]) {
-            try { return decodeURIComponent(m[1]).trim(); } catch (_) { return m[1].trim(); }
-          }
-        }
-        return s;
+        return extractEmbeddedKey(s) || s;
       }
 
       function detectNavigatorLang() {
@@ -1041,7 +1195,11 @@ export function renderAuthPageHtml({
           revealBtn.setAttribute("title", eyeLbl);
         }
         if (errBox && !errBox.hidden) {
-          errBox.textContent = customErrText || (META.usePin ? d.errorPin : d.errorKey);
+          if (noticeKind === "session_link") {
+            errBox.textContent = d.sessionLinkHint || customErrText || "";
+          } else {
+            errBox.textContent = customErrText || (META.usePin ? d.errorPin : d.errorKey);
+          }
         }
         if (submitBtn) {
           submitBtn.textContent = submitting ? (d.submittingBtn || d.submitBtn) : d.submitBtn;
@@ -1132,6 +1290,29 @@ export function renderAuthPageHtml({
         if (s.indexOf("secret-key=") !== -1 || /(?:^|[?&#])(?:secret_key|key|k)=/i.test(s)) return true;
         return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
       }
+      function showUiInfo(msg, kind) {
+        var d = I18N[META.lang] || I18N.zh;
+        noticeKind = kind || "info";
+        customErrText = msg || (kind === "session_link" ? d.sessionLinkHint || "" : "");
+        if (errBox) {
+          errBox.classList.add("is-info");
+          errBox.setAttribute("role", "status");
+          errBox.textContent = customErrText;
+          errBox.hidden = !customErrText;
+        }
+        if (input) input.setAttribute("aria-invalid", "false");
+      }
+
+      function handleKeylessSessionLink(targetPath) {
+        savePendingRedirect(targetPath);
+        if (input) {
+          input.value = "";
+          input.focus();
+        }
+        var d = I18N[META.lang] || I18N.zh;
+        showUiInfo(d.sessionLinkHint || "", "session_link");
+      }
+
       function readFromClipboard(autoMode) {
         if (!input || !navigator.clipboard || !navigator.clipboard.readText) {
           if (!autoMode && input) input.focus();
@@ -1141,6 +1322,17 @@ export function renderAuthPageHtml({
           var raw = String(txt || "").trim();
           if (!raw) return;
           if (autoMode && !looksLikeSecret(raw)) return;
+          if (isUi && !autoMode) {
+            var embeddedKey = extractEmbeddedKey(raw);
+            var linkPath = extractSessionLinkPath(raw);
+            if (!embeddedKey && linkPath) {
+              handleKeylessSessionLink(linkPath);
+              return;
+            }
+            if (embeddedKey && linkPath) {
+              savePendingRedirect(linkPath);
+            }
+          }
           var clean = extractKey(raw);
           if (clean) {
             input.value = clean;
@@ -1166,7 +1358,19 @@ export function renderAuthPageHtml({
       if (input) {
         input.addEventListener("paste", function () {
           setTimeout(function () {
-            var clean = extractKey(input.value);
+            var rawVal = String(input.value || "").trim();
+            if (isUi) {
+              var embeddedKey = extractEmbeddedKey(rawVal);
+              var linkPath = extractSessionLinkPath(rawVal);
+              if (!embeddedKey && linkPath) {
+                handleKeylessSessionLink(linkPath);
+                return;
+              }
+              if (embeddedKey && linkPath) {
+                savePendingRedirect(linkPath);
+              }
+            }
+            var clean = extractKey(rawVal);
             if (clean && clean !== input.value) input.value = clean;
           }, 0);
         });
@@ -1174,8 +1378,11 @@ export function renderAuthPageHtml({
 
       function showUiError(msg) {
         var d = I18N[META.lang] || I18N.zh;
+        noticeKind = "error";
         customErrText = msg || "";
         if (errBox) {
+          errBox.classList.remove("is-info");
+          errBox.setAttribute("role", "alert");
           errBox.textContent = customErrText || d.errorKey;
           errBox.hidden = false;
         }
@@ -1183,12 +1390,26 @@ export function renderAuthPageHtml({
       }
 
       function clearUiError() {
+        noticeKind = "";
         customErrText = "";
         if (errBox) {
+          errBox.classList.remove("is-info");
+          errBox.setAttribute("role", "alert");
           errBox.textContent = "";
           errBox.hidden = true;
         }
         if (input) input.setAttribute("aria-invalid", "false");
+      }
+
+      function completeUiLoginRedirect() {
+        var target = sanitizeRedirectPath(pendingRedirectTarget || readPendingRedirect());
+        clearPendingRedirect();
+        var currentRel = window.location.pathname + window.location.search;
+        if (target && target !== currentRel) {
+          window.location.replace(target);
+          return;
+        }
+        window.location.reload();
       }
 
       function submitUiLogin(cleanKey) {
@@ -1211,13 +1432,22 @@ export function renderAuthPageHtml({
           });
         }).then(function (result) {
           if (result.ok) {
-            window.location.reload();
+            completeUiLoginRedirect();
             return;
           }
           submitting = false;
           if (submitBtn) {
             submitBtn.disabled = false;
             submitBtn.textContent = (I18N[META.lang] || I18N.zh).submitBtn;
+          }
+          if (result.data && result.data.code === "SESSION_LINK_WITHOUT_KEY") {
+            if (result.data.redirectPath) savePendingRedirect(result.data.redirectPath);
+            if (input) {
+              input.value = "";
+              input.focus();
+            }
+            showUiInfo(result.data.error || ((I18N[META.lang] || I18N.zh).sessionLinkHint || ""), "session_link");
+            return;
           }
           showUiError(result.data && result.data.error ? result.data.error : "");
           if (input) input.focus();
@@ -1267,20 +1497,36 @@ export function renderAuthPageHtml({
       var form = document.getElementById("js-auth-form");
       if (form && input) {
         form.addEventListener("submit", function (e) {
-          var clean = extractKey(input.value);
-          if (clean) input.value = clean;
+          var rawVal = String(input.value || "").trim();
           if (isUi) {
             e.preventDefault();
-            if (!clean) {
+            var embeddedKey = extractEmbeddedKey(rawVal);
+            var linkPath = extractSessionLinkPath(rawVal);
+            if (!embeddedKey && linkPath) {
+              handleKeylessSessionLink(linkPath);
+              return;
+            }
+            if (embeddedKey && linkPath) {
+              savePendingRedirect(linkPath);
+            }
+            var cleanUi = embeddedKey || extractKey(rawVal);
+            if (cleanUi) input.value = cleanUi;
+            if (!cleanUi) {
               input.focus();
               return;
             }
-            submitUiLogin(clean);
+            submitUiLogin(cleanUi);
+            return;
           }
+          var clean = extractKey(rawVal);
+          if (clean) input.value = clean;
         });
       }
 
       if (isUi) {
+        if (/^\\/remote\\/chat\\/.+/i.test(window.location.pathname)) {
+          clearPendingRedirect();
+        }
         var urlSecret = extractAndCleanUrlSecret();
         if (urlSecret && input) {
           input.value = urlSecret;

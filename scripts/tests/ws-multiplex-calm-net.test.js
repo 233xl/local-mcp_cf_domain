@@ -621,7 +621,7 @@ with sync_playwright() as p:
     assert mob_calm["overflow"] <= 1, f"Mobile overflow: {mob_calm}"
 
     # Verify ... menu subordinate hierarchy, quiet outline probe button, zero clipping & clean RTT at 390px and 320px across zh/en/ja
-    expected_proto = {"zh": "WebSocket 直连", "en": "WebSocket", "ja": "WebSocket"}
+    expected_proto = {"zh": "本机直连", "en": "Local Direct", "ja": "ローカル直結"}
     for vw, vh in ((390, 844), (320, 568)):
         page_m.set_viewport_size({"width": vw, "height": vh})
         for lang in ("zh", "en", "ja"):

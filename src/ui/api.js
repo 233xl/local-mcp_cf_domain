@@ -8,8 +8,9 @@ import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 
 import {
+  analyzeAuthInput,
   detectAuthPageLanguage,
-  extractCredentialFromInput,
+  getAuthSessionLinkHint,
   renderAuthPageHtml,
 } from "../core/auth-page.js";
 import { discoverLocalSkills } from "../core/context-discovery.js";
@@ -613,27 +614,78 @@ export function createUiRouter({
     return safeEqualStr(sig, expected);
   }
 
+  function buildSessionCookie(req, token) {
+    const secureAttr = isSecureRequest(req, config) ? "; Secure" : "";
+    return `${COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; Path=/; Max-Age=${COOKIE_TTL_SECONDS}; SameSite=Lax${secureAttr}`;
+  }
+
+  function buildClearSessionCookie(req) {
+    const secureAttr = isSecureRequest(req, config) ? "; Secure" : "";
+    return `${COOKIE_NAME}=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax${secureAttr}`;
+  }
+
+  function buildTopLevelCookieUpgradeHeaders(req, url) {
+    if (req.method !== "GET" || !config.state.secretKey) return null;
+    const shouldRefresh =
+      verifySessionCookie(req) ||
+      (config.state.connectionMode !== "local" && auth.hasValidSecretKey(req, url));
+    if (!shouldRefresh) return null;
+    const token = signSessionToken(Date.now() + COOKIE_TTL_SECONDS * 1000);
+    return { "Set-Cookie": buildSessionCookie(req, token) };
+  }
+
   function isUiAuthenticated(req, url) {
     if (config.state.connectionMode === "local" && auth.isDirectLoopback(req)) return true;
     if (auth.hasValidSecretKey(req, url)) return true;
     return verifySessionCookie(req);
   }
 
-  function checkSameOriginRequest(req) {
-    const origin = req.headers.origin;
-    if (!origin) return true;
+  function isAllowedOriginUrl(rawUrl, req) {
+    const str = String(rawUrl || "").trim();
+    if (!str || str.toLowerCase() === "null") return false;
     try {
-      const originHost = new URL(origin).host.toLowerCase();
+      const parsed = new URL(str);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+      const originHost = parsed.host.toLowerCase();
       const fwdHost = String(req.headers["x-forwarded-host"] || "").split(",")[0].trim().toLowerCase();
       const reqHost = String(req.headers.host || "").trim().toLowerCase();
-      if (originHost && (originHost === fwdHost || originHost === reqHost)) return true;
-      if (config.state.publicMcpUrl && new URL(config.state.publicMcpUrl).origin === origin) return true;
+      const fwdProto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
+      if (config.state.publicMcpUrl) {
+        try {
+          if (new URL(config.state.publicMcpUrl).origin.toLowerCase() === parsed.origin.toLowerCase()) {
+            return true;
+          }
+        } catch {}
+      }
+      if (originHost && fwdHost && originHost === fwdHost) {
+        if (fwdProto === "https" && parsed.protocol !== "https:") return false;
+        return true;
+      }
+      if (originHost && reqHost && originHost === reqHost) {
+        if (!fwdHost && fwdProto === "https" && parsed.protocol !== "https:") return false;
+        return true;
+      }
     } catch {}
     return false;
   }
 
-  function checkSameOriginPost(req) {
-    if (req.method === "GET" || req.method === "HEAD") return true;
+  function checkSameOriginRequest(req) {
+    const secFetchSite = String(req.headers["sec-fetch-site"] || "").trim().toLowerCase();
+    if (secFetchSite && secFetchSite !== "same-origin") {
+      return false;
+    }
+    if (req.headers.origin !== undefined) {
+      return isAllowedOriginUrl(req.headers.origin, req);
+    }
+    if (req.headers.referer !== undefined && String(req.headers.referer || "").trim()) {
+      return isAllowedOriginUrl(req.headers.referer, req);
+    }
+    return true;
+  }
+
+  function checkSameOriginMutation(req) {
+    const method = String(req.method || "GET").toUpperCase();
+    if (method === "GET" || method === "HEAD" || method === "OPTIONS") return true;
     return checkSameOriginRequest(req);
   }
 
@@ -818,10 +870,11 @@ export function createUiRouter({
     UI_STATIC_ASSET_DEFS.filter((def) => def.kind !== "html").map((def) => [def.routePath, def.relFile])
   );
 
-  function sendSsrHtml(req, res, html) {
+  function sendSsrHtml(req, res, html, extraHeaders = null) {
     const buf = Buffer.from(html, "utf8");
     res.writeHead(200, {
       ...SECURITY_HEADERS,
+      ...(extraHeaders || {}),
       "Content-Type": "text/html; charset=utf-8",
       "Content-Length": String(buf.length),
       "Cache-Control": "no-store",
@@ -885,6 +938,7 @@ export function createUiRouter({
           config.state.uiLanguage || "auto"
         );
         recordUiActivityForMcp({ config, consumeJustUpdated: true });
+        const upgradeCookieHeaders = buildTopLevelCookieUpgradeHeaders(req, url);
         return sendSsrHtml(
           req,
           res,
@@ -898,7 +952,8 @@ export function createUiRouter({
             version: config.state.version || "",
             connectionMode: config.state.connectionMode || "tunnel",
             assetVersion: staticAssets.getVersion(),
-          })
+          }),
+          upgradeCookieHeaders
         );
       }
       if (pathname === "/assets/version.json") {
@@ -919,14 +974,18 @@ export function createUiRouter({
           return sendSsrHtml(req, res, renderUnauthPage(req, url));
         }
         recordUiActivityForMcp({ config, consumeJustUpdated: true });
-        staticAssets.serveAsset(req, res, url, "index.html", { securityHeaders: SECURITY_HEADERS });
+        const upgradeCookieHeaders = buildTopLevelCookieUpgradeHeaders(req, url);
+        staticAssets.serveAsset(req, res, url, "index.html", {
+          securityHeaders: SECURITY_HEADERS,
+          extraHeaders: upgradeCookieHeaders,
+        });
         return true;
       }
     }
 
     if (!pathname.startsWith("/api/ui/")) return false;
 
-    if (!checkSameOriginPost(req)) {
+    if (!checkSameOriginMutation(req)) {
       sendJson(res, 403, { ok: false, error: "Invalid origin" }, SECURITY_HEADERS);
       return true;
     }
@@ -955,12 +1014,28 @@ export function createUiRouter({
         return true;
       }
 
-      const providedKey = extractCredentialFromInput(body.key || body.url || "");
+      const analyzedInput = analyzeAuthInput(body.key || body.url || "");
+      const providedKey = analyzedInput.key;
       const valid =
         (config.state.connectionMode === "local" && auth.isDirectLoopback(req)) ||
         (Boolean(providedKey) && Boolean(config.state.secretKey) && safeEqualStr(providedKey, config.state.secretKey));
 
       if (!valid) {
+        if (analyzedInput.kind === "session_link_without_key") {
+          const { lang } = detectAuthPageLanguage(req, "", config.state.uiLanguage || "auto");
+          sendJson(
+            res,
+            401,
+            {
+              ok: false,
+              code: "SESSION_LINK_WITHOUT_KEY",
+              redirectPath: analyzedInput.targetPath,
+              error: getAuthSessionLinkHint(lang),
+            },
+            SECURITY_HEADERS
+          );
+          return true;
+        }
         const nextCount = bucket && bucket.resetAt > now ? bucket.count + 1 : 1;
         loginFailures.set(ip, { count: nextCount, resetAt: now + LOGIN_WINDOW_MS });
         sendJson(res, 401, { ok: false, error: copy.auth.invalidKey }, SECURITY_HEADERS);
@@ -969,14 +1044,13 @@ export function createUiRouter({
 
       loginFailures.delete(ip);
       const token = signSessionToken(now + COOKIE_TTL_SECONDS * 1000);
-      const secureAttr = isSecureRequest(req, config) ? "; Secure" : "";
-      const cookie = `${COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; Path=/; Max-Age=${COOKIE_TTL_SECONDS}; SameSite=Strict${secureAttr}`;
+      const cookie = buildSessionCookie(req, token);
       sendJson(res, 200, { ok: true }, { ...SECURITY_HEADERS, "Set-Cookie": cookie });
       return true;
     }
 
     if (req.method === "POST" && pathname === "/api/ui/logout") {
-      const cookie = `${COOKIE_NAME}=; HttpOnly; Path=/; Max-Age=0; SameSite=Strict`;
+      const cookie = buildClearSessionCookie(req);
       sendJson(res, 200, { ok: true }, { ...SECURITY_HEADERS, "Set-Cookie": cookie });
       return true;
     }

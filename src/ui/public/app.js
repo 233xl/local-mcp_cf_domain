@@ -13,6 +13,8 @@ import {
   IOS_EDGE_GUARD_PX,
   isPointInIosEdgeHotZone,
   isSwipeBlockedTarget,
+  resolveColdDeepLinkTarget,
+  resolveNetworkLinkRoute,
   resolveSwipeTransitionMode,
   shouldCommitSwipe,
 } from "/assets/mobile-nav-helpers.js";
@@ -551,6 +553,7 @@ const state = {
   serverName: "",
   deviceId: "",
   connectionMode: "tunnel",
+  isLoopback: null,
   allowedRoots: [],
   capabilities: {},
   engines: [],
@@ -585,6 +588,7 @@ const state = {
     online: typeof navigator !== "undefined" ? navigator.onLine !== false : true,
     lastMeasuredAt: 0,
     transportMode: "ws",
+    linkRoute: "",
     wsOpenCount: 0,
     sseOpenCount: 0,
     reconnectCount: 0,
@@ -1722,8 +1726,15 @@ function shouldShowNetworkAlert() {
 function syncNetMetricsSnapshot() {
   try {
     const ns = state.netStats;
+    const linkRoute = resolveNetworkLinkRoute({
+      hostname: typeof window !== "undefined" ? window.location?.hostname || "" : "",
+      connectionMode: state.connectionMode,
+      isLoopback: state.isLoopback,
+      linkRouteOverride: ns.linkRoute,
+    });
     window.__lmcpNetMetrics = {
       mode: liveMode,
+      linkRoute,
       state: state.transportState,
       clientId: state.transportClientId,
       wsOpenCount: Number(ns.wsOpenCount || 0),
@@ -1805,48 +1816,62 @@ function recordNetworkFailure() {
 function resolveNetworkTelemetryView() {
   const wb = wbCopy();
   const ns = state.netStats;
-  const isSse = liveMode === "sse" || ns.transportMode === "sse";
-  const protoShort = isSse ? wb.netProtoShortSse || "SSE" : wb.netProtoShortWs || "WS";
-  const protoLabel = isSse ? wb.netProtoSse || "SSE" : wb.netProtoWs || "WebSocket";
+  const linkRoute = resolveNetworkLinkRoute({
+    hostname: typeof window !== "undefined" ? window.location?.hostname || "" : "",
+    connectionMode: state.connectionMode,
+    isLoopback: state.isLoopback,
+    linkRouteOverride: ns.linkRoute,
+  });
+  const routeLabels = {
+    relay: wb.netRouteRelay || "Cloud Relay",
+    local: wb.netRouteLocal || "Local Direct",
+    lan: wb.netRouteLan || "LAN Direct",
+    p2p: wb.netRouteP2p || "P2P Direct",
+  };
+  const routeLabel = routeLabels[linkRoute] || routeLabels.relay;
   const healthyText = wb.netHealthy || "Connected";
   const alertActive = shouldShowNetworkAlert();
 
   let tone = "muted";
-  let badgeText = `[ ${protoShort} ]`;
+  let protoLabel = routeLabel;
+  let badgeText = `[ ${routeLabel} ]`;
   let statusText = wb.rttPending || "--ms";
 
   if (ns.probing) {
     tone = "gold";
     statusText = wb.rttProbing || "Probing…";
-    badgeText = `[ ${protoShort} · ${statusText} ]`;
+    badgeText = `[ ${routeLabel} · ${statusText} ]`;
   } else if (ns.online === false) {
     tone = "err";
     statusText = wb.rttOffline || "Offline";
+    protoLabel = statusText;
     badgeText = `[ ${statusText} ]`;
   } else if (alertActive) {
     tone = "err";
-    statusText = wb.rttReconnecting || "Reconnecting…";
+    statusText = wb.rttReconnecting || "Reconnecting";
+    protoLabel = statusText;
     badgeText = `[ ${statusText} ]`;
   } else if (ns.lastRttMs !== null) {
     const ms = ns.lastRttMs;
     tone = ms >= 180 ? "gold" : "ok";
     statusText = (wb.rttGood || "{ms}ms").replace("{ms}", String(ms));
-    badgeText = `[ ${protoShort} · ${statusText} ]`;
+    badgeText = `[ ${routeLabel} · ${statusText} ]`;
   } else if (state.transportState === "open") {
     tone = "ok";
     statusText = healthyText;
-    badgeText = `[ ${protoShort} ]`;
+    badgeText = `[ ${routeLabel} ]`;
   }
 
   const connectedCalm = state.transportState === "open" && ns.online !== false && !alertActive;
   return {
     tone,
-    protoShort,
+    linkRoute,
+    protoShort: routeLabel,
     protoLabel,
     badgeText,
     statusText,
     alertActive,
-    alertLabel: ns.online === false ? wb.rttOffline || "Offline" : wb.rttReconnecting || "Reconnecting…",
+    alertLabel: ns.online === false ? wb.rttOffline || "Offline" : wb.rttReconnecting || "Reconnecting",
     title: wb.rttTitle || "Click to inspect link status & probe",
     lastText: ns.lastRttMs !== null ? `${ns.lastRttMs}ms` : connectedCalm ? healthyText : wb.rttPending || "--ms",
     avgText: ns.avgRttMs !== null ? `${ns.avgRttMs}ms` : wb.rttPending || "--ms",
@@ -1868,7 +1893,7 @@ function renderLinkRttPopoverMarkup(originKey = "") {
         </span>
       </div>
       <div class="rtt-popover-rows">
-        <div class="rtt-popover-row"><span>${esc(wb.rttModeLabel || "Protocol")}</span><strong data-rtt-field="mode">${esc(view.protoLabel)}</strong></div>
+        <div class="rtt-popover-row"><span>${esc(wb.rttModeLabel || "Link Path")}</span><strong data-rtt-field="mode">${esc(view.protoLabel)}</strong></div>
         <div class="rtt-popover-row"><span>${esc(wb.rttLastLabel || "Ping RTT")}</span><strong data-rtt-field="last">${esc(view.lastText)}</strong></div>
         <div class="rtt-popover-row"><span>${esc(wb.rttAvgLabel || "Avg RTT")}</span><strong data-rtt-field="avg">${esc(view.avgText)}</strong></div>
       </div>
@@ -2213,12 +2238,14 @@ function parseRouteFromPathname(pathname) {
 }
 
 function buildSessionUrl(session) {
-  const base = buildChatBasePath();
-  if (!session?.id) return base;
+  const defaultBase = buildChatBasePath();
+  if (!session?.id) return defaultBase;
   const engine = String(session.engine || "").trim() || "session";
   let rawId = String(session.sessionId || session.id || "").trim();
   const prefix = `${engine}:`;
   if (rawId.startsWith(prefix)) rawId = rawId.slice(prefix.length);
+  const base =
+    !state.deviceId && session.deviceId ? `/remote/chat/${encodeURIComponent(session.deviceId)}` : defaultBase;
   return `${base}/${encodeURIComponent(engine)}/session/${encodeURIComponent(rawId)}`;
 }
 
@@ -2433,6 +2460,7 @@ function patchMasterDetailClassesOnly({ skipHistorySync = false } = {}) {
 }
 
 function enterBackToListState({ useRender = true } = {}) {
+  clearColdDeepLinkRetry();
   state.mobileDetailOpen = false;
   state.loadingDetailFor = "";
   state.showDetailSkeleton = "";
@@ -2498,7 +2526,21 @@ function resumeActiveSession({ usePatchMasterDetail = false } = {}) {
 
 const mobileHistory = createMobileHistoryController({
   getHref: () => `${window.location.pathname}${window.location.search}`,
-  getDetailHref: () => (state.activeDetail ? buildSessionUrl(state.activeDetail) : ""),
+  getDetailHref: () => {
+    if (state.activeDetail) return buildSessionUrl(state.activeDetail);
+    if (state.selectedId && state.mobileDetailOpen) {
+      const idx = state.selectedId.indexOf(":");
+      if (idx > 0) {
+        return buildSessionUrl({
+          id: state.selectedId,
+          engine: state.selectedId.slice(0, idx),
+          sessionId: state.selectedId.slice(idx + 1),
+        });
+      }
+      return window.location.pathname;
+    }
+    return "";
+  },
   getPathname: () => window.location.pathname,
   getSnapshot: () => ({
     mobileOrTablet: isMobileOrTabletLayerViewport(),
@@ -2514,9 +2556,10 @@ const mobileHistory = createMobileHistoryController({
     hasMenu: hasAnyOpenMenu(),
   }),
   getBaseState: () => {
-    if (state.activeDetail && (!isPhoneViewport() || state.mobileDetailOpen)) {
+    const activeId = state.activeDetail?.id || state.selectedId || "";
+    if (activeId && (!isPhoneViewport() || state.mobileDetailOpen)) {
       return {
-        lmcpDetail: state.activeDetail.id,
+        lmcpDetail: activeId,
         lmcpFromList: Boolean(state.enteredDetailFromList),
       };
     }
@@ -2543,6 +2586,7 @@ const mobileHistory = createMobileHistoryController({
     return false;
   },
   onRouteBackToList: () => {
+    clearColdDeepLinkRetry();
     state.mobileDetailOpen = false;
     state.enteredDetailFromList = false;
     render({ skipHistorySync: true });
@@ -2554,20 +2598,32 @@ const mobileHistory = createMobileHistoryController({
   onRouteToSession: async (evState, { allowSameSelected = false } = {}) => {
     const parsed = parseRouteFromPathname(window.location.pathname);
     if (!parsed) return false;
-    const matched = matchSessionForRoute(parsed, state.sessions);
-    if (!matched) return false;
-    if (!allowSameSelected && matched.id === state.selectedId) return false;
+    const coldTarget = resolveColdDeepLinkTarget({
+      route: parsed,
+      sessions: state.sessions,
+      canReply: Boolean(state.capabilities?.agents),
+      untitledLabel: UI_COPY.session.untitled,
+    });
+    if (!coldTarget) return false;
+    const targetId = coldTarget.targetId;
+    if (!allowSameSelected && targetId === state.selectedId) return false;
     captureAndPersistActiveTimelineAnchor();
     persistActiveRightWorkspaceState();
-    const savedAnchor = getSessionReadingAnchor(matched.id);
-    state.selectedId = matched.id;
+    const savedAnchor = getSessionReadingAnchor(targetId);
+    state.selectedId = targetId;
     state.stickyBottom = savedAnchor ? savedAnchor.stickyBottom !== false : true;
     state.mobileDetailOpen = true;
     state.enteredDetailFromList = Boolean(evState?.lmcpFromList);
-    state.activeDetail = getDetailCache(matched.id)?.session || { ...matched, timeline: [] };
+    state.activeDetail = getDetailCache(targetId)?.session || coldTarget.seedSession;
     syncLiveSubscription();
     render({ skipHistorySync: true });
-    await fetchSessionDetail(matched.id, { silent: Boolean(state.activeDetail?.timeline?.length) });
+    await fetchSessionDetail(targetId, {
+      silent: Boolean(state.activeDetail?.timeline?.length),
+      preserveDeepLinkSeed: Boolean(coldTarget.seedSession?._coldDeepLinkPending),
+    });
+    if (state.selectedId === targetId && state.activeDetail?._coldDeepLinkPending) {
+      scheduleColdDeepLinkRetry(targetId);
+    }
     render({ skipHistorySync: true });
     if (state.rightPanelOpen) void syncRightPanelForSession();
     return true;
@@ -3302,6 +3358,10 @@ async function bootstrap() {
   installUiVersionWatcher();
 
   state.pendingRoute = parseRouteFromPathname(window.location.pathname);
+  if (state.pendingRoute?.engine && state.pendingRoute?.sessionId) {
+    state.selectedId = `${state.pendingRoute.engine}:${state.pendingRoute.sessionId}`;
+    state.mobileDetailOpen = true;
+  }
 
   const urlSecret = extractUrlSecret();
   if (urlSecret) {
@@ -3567,6 +3627,10 @@ async function loadCockpitData({ initial = false, targetId = state.selectedId, k
   state.serverName = boot.data.serverName || "";
   if (boot.data.deviceId !== undefined) state.deviceId = boot.data.deviceId || "";
   state.connectionMode = boot.data.connectionMode || "tunnel";
+  state.isLoopback = typeof boot.data.isLoopback === "boolean" ? boot.data.isLoopback : null;
+  if (typeof boot.data.linkRoute === "string") {
+    state.netStats.linkRoute = boot.data.linkRoute;
+  }
   if (boot.data.language) {
     state.serverLanguage = boot.data.language;
     syncLanguage();
@@ -3608,23 +3672,22 @@ async function loadCockpitData({ initial = false, targetId = state.selectedId, k
   }
 
   let effectiveTargetId = targetId;
+  let coldDeepLinkTarget = null;
   if (initial && state.pendingRoute) {
     const routeRef = state.pendingRoute;
-    const matched = matchSessionForRoute(routeRef, state.sessions);
     state.pendingRoute = null;
-    if (matched) {
-      effectiveTargetId = matched.id;
-      state.selectedId = matched.id;
-      state.mobileDetailOpen = true;
-      syncSessionUrl(matched, { replace: true });
-    } else if (routeRef?.engine && routeRef?.sessionId) {
-      effectiveTargetId = `${routeRef.engine}:${routeRef.sessionId}`;
+    coldDeepLinkTarget = resolveColdDeepLinkTarget({
+      route: routeRef,
+      sessions: state.sessions,
+      initialDetail: boot.data?.initialDetail || null,
+      canReply: Boolean(state.capabilities?.agents),
+      untitledLabel: UI_COPY.session.untitled,
+    });
+    if (coldDeepLinkTarget) {
+      effectiveTargetId = coldDeepLinkTarget.targetId;
       state.selectedId = effectiveTargetId;
       state.mobileDetailOpen = true;
-      syncSessionUrl(
-        { id: effectiveTargetId, engine: routeRef.engine, sessionId: routeRef.sessionId },
-        { replace: true }
-      );
+      syncSessionUrl(coldDeepLinkTarget.urlSession, { replace: true });
     }
   }
 
@@ -3646,7 +3709,7 @@ async function loadCockpitData({ initial = false, targetId = state.selectedId, k
   if (effectiveTargetId) {
     const savedAnchor = getSessionReadingAnchor(effectiveTargetId);
     state.stickyBottom = savedAnchor ? savedAnchor.stickyBottom !== false : true;
-    const inlined = boot.data?.initialDetail;
+    const inlined = coldDeepLinkTarget?.initialDetail || boot.data?.initialDetail || null;
     if (inlined && inlined.id === effectiveTargetId) {
       const prev =
         state.activeDetail?.id === effectiveTargetId
@@ -3657,11 +3720,73 @@ async function loadCockpitData({ initial = false, targetId = state.selectedId, k
       if (state.selectedId === effectiveTargetId) {
         state.activeDetail = merged;
       }
+      clearColdDeepLinkRetry();
     } else {
-      await fetchSessionDetail(effectiveTargetId, { silent: keepExtra });
+      if (coldDeepLinkTarget && (!state.activeDetail || state.activeDetail.id !== effectiveTargetId)) {
+        state.activeDetail = getDetailCache(effectiveTargetId)?.session || coldDeepLinkTarget.seedSession;
+      }
+      await fetchSessionDetail(effectiveTargetId, {
+        silent: keepExtra,
+        preserveDeepLinkSeed: Boolean(coldDeepLinkTarget),
+      });
+      if (state.selectedId === effectiveTargetId && state.activeDetail?._coldDeepLinkPending) {
+        scheduleColdDeepLinkRetry(effectiveTargetId);
+      }
     }
   }
   return true;
+}
+
+const COLD_DEEPLINK_RETRY_DELAYS_MS = [400, 800, 1200, 1800, 2500, 3500];
+let coldDeepLinkRetryTimer = null;
+let coldDeepLinkRetryTargetId = "";
+let coldDeepLinkRetryAttempt = 0;
+
+function clearColdDeepLinkRetry() {
+  if (coldDeepLinkRetryTimer) {
+    clearTimeout(coldDeepLinkRetryTimer);
+    coldDeepLinkRetryTimer = null;
+  }
+  coldDeepLinkRetryTargetId = "";
+  coldDeepLinkRetryAttempt = 0;
+}
+
+function scheduleColdDeepLinkRetry(targetId) {
+  if (!targetId) return;
+  if (coldDeepLinkRetryTargetId !== targetId) {
+    clearColdDeepLinkRetry();
+    coldDeepLinkRetryTargetId = targetId;
+  }
+  if (coldDeepLinkRetryTimer) return;
+  if (coldDeepLinkRetryAttempt >= COLD_DEEPLINK_RETRY_DELAYS_MS.length) return;
+  const delayMs = COLD_DEEPLINK_RETRY_DELAYS_MS[coldDeepLinkRetryAttempt++];
+  coldDeepLinkRetryTimer = setTimeout(async () => {
+    coldDeepLinkRetryTimer = null;
+    if (
+      !state.authenticated ||
+      state.selectedId !== targetId ||
+      !state.activeDetail ||
+      state.activeDetail.id !== targetId ||
+      !state.activeDetail._coldDeepLinkPending
+    ) {
+      clearColdDeepLinkRetry();
+      return;
+    }
+    const res = await fetchSessionDetail(targetId, {
+      silent: true,
+      forceFresh: true,
+      preserveDeepLinkSeed: true,
+    });
+    if (res?.session && state.selectedId === targetId) {
+      clearColdDeepLinkRetry();
+      patchLiveRegions({ timelineChanged: true });
+      void refreshSessionsSlice({ background: true });
+      return;
+    }
+    if (state.selectedId === targetId && state.activeDetail?._coldDeepLinkPending) {
+      scheduleColdDeepLinkRetry(targetId);
+    }
+  }, delayMs);
 }
 
 let listFreezeFlushTimer = null;
@@ -3965,10 +4090,15 @@ async function fetchSessionDetail(sessionId, opts = {}) {
       putDetailCache(sessionId, { session: merged });
       if (state.selectedId === sessionId) {
         state.activeDetail = merged;
+        clearColdDeepLinkRetry();
       }
       return { unchanged: false, session: merged };
     }
-    if (!state.sessions.some((s) => s.id === sessionId) && state.selectedId === sessionId) {
+    const preserveDeepLinkSeed = Boolean(
+      (typeof opts === "object" && opts.preserveDeepLinkSeed) ||
+        (state.activeDetail?.id === sessionId && state.activeDetail?._coldDeepLinkPending)
+    );
+    if (!preserveDeepLinkSeed && !state.sessions.some((s) => s.id === sessionId) && state.selectedId === sessionId) {
       state.activeDetail = null;
     }
     return { unchanged: false };
@@ -4231,6 +4361,7 @@ function patchDetailPaneOnly({ skipHistorySync = false } = {}) {
 
 async function selectSessionById(id) {
   if (!id) return;
+  clearColdDeepLinkRetry();
   const listEl = document.getElementById("session-list-region");
   if (listEl && !state.mobileDetailOpen) {
     state.sessionListScrollTop = listEl.scrollTop || 0;
@@ -6003,8 +6134,10 @@ function applySessionDelta(delta) {
   if (!nextPendingQuestion || (cur.pendingQuestion?.stepId || "") !== (nextPendingQuestion?.stepId || "")) {
     state.selectedAskOptionsBySession.delete(delta.sessionId);
   }
+  const wasColdDeepLinkPending = Boolean(cur._coldDeepLinkPending);
   const updated = {
     ...cur,
+    _coldDeepLinkPending: false,
     status: nextStatus,
     version: delta.version || cur.version,
     canReply: delta.canReply !== undefined ? Boolean(delta.canReply) : cur.canReply,
@@ -6024,6 +6157,14 @@ function applySessionDelta(delta) {
   };
   state.activeDetail = updated;
   putDetailCache(delta.sessionId, { session: updated });
+  if (wasColdDeepLinkPending) {
+    clearColdDeepLinkRetry();
+    void fetchSessionDetail(delta.sessionId, { silent: true, forceFresh: true }).then((res) => {
+      if (res?.session && state.selectedId === delta.sessionId) {
+        patchLiveRegions({ timelineChanged: true });
+      }
+    });
+  }
 
   const listIdx = state.sessions.findIndex((s) => s.id === delta.sessionId);
   if (listIdx >= 0) {
@@ -6218,7 +6359,12 @@ async function handleLiveServerMessage(msg) {
     clearNetworkGraceAlert({ patch: true });
     scheduleAdaptiveBackupPoll();
     syncLiveSubscription();
-    if (state.selectedId && (!state.activeDetail || state.activeDetail.id !== state.selectedId)) {
+    if (
+      state.selectedId &&
+      (!state.activeDetail ||
+        state.activeDetail.id !== state.selectedId ||
+        state.activeDetail._coldDeepLinkPending)
+    ) {
       void syncVisibleCockpitState({ reason: "sse_reconnect" });
     }
     return;

@@ -243,6 +243,127 @@ function arraysEqual(a, b) {
   return true;
 }
 
+export function isLoopbackHostname(rawHost = "") {
+  const host = String(rawHost || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "");
+  if (!host) return false;
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (host === "::1" || host === "0:0:0:0:0:0:0:1") return true;
+  if (/^127(?:\.\d{1,3}){3}$/.test(host)) {
+    return host.split(".").every((part) => Number(part) >= 0 && Number(part) <= 255);
+  }
+  return false;
+}
+
+export function isLanPrivateHostname(rawHost = "") {
+  const host = String(rawHost || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "");
+  if (!host || isLoopbackHostname(host)) return false;
+  if (host.endsWith(".local") || host.endsWith(".lan")) return true;
+  if (/^(?:fc|fd)[0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host)) return true;
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!ipv4) return false;
+  const octets = ipv4.slice(1).map((n) => Number(n));
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = octets;
+  if (a === 10) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 169 && b === 254) return true;
+  return false;
+}
+
+export function resolveNetworkLinkRoute({
+  hostname = "",
+  connectionMode = "",
+  isLoopback = null,
+  linkRouteOverride = "",
+} = {}) {
+  const override = String(linkRouteOverride || "").trim().toLowerCase();
+  if (override === "p2p" || override === "local" || override === "lan" || override === "relay") {
+    return override;
+  }
+  const host = String(hostname || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "");
+  if (host) {
+    if (isLoopbackHostname(host)) {
+      return isLoopback === false ? "relay" : "local";
+    }
+    if (isLanPrivateHostname(host)) {
+      return isLoopback === false && String(connectionMode || "").toLowerCase() === "relay" ? "relay" : "lan";
+    }
+    return "relay";
+  }
+  if (isLoopback === true || String(connectionMode || "").toLowerCase() === "local") {
+    return "local";
+  }
+  return "relay";
+}
+
+export function resolveColdDeepLinkTarget({
+  route = null,
+  sessions = [],
+  initialDetail = null,
+  canReply = false,
+  untitledLabel = "New session",
+} = {}) {
+  if (!route || !route.engine || !route.sessionId) return null;
+  const eng = String(route.engine).trim().toLowerCase();
+  const sid = String(route.sessionId).trim();
+  if (!eng || !sid) return null;
+  const composite = `${eng}:${sid}`;
+  const list = Array.isArray(sessions) ? sessions : [];
+  const matched =
+    list.find((s) => s?.id === composite) ||
+    list.find((s) => String(s?.engine || "").toLowerCase() === eng && s?.sessionId === sid) ||
+    list.find((s) => s?.id === sid || s?.sessionId === sid) ||
+    null;
+  const targetId = matched?.id || composite;
+  const initialMatches =
+    initialDetail &&
+    (initialDetail.id === targetId ||
+      initialDetail.id === composite ||
+      (String(initialDetail.engine || "").toLowerCase() === eng && initialDetail.sessionId === sid))
+      ? initialDetail
+      : null;
+  const effectiveId = initialMatches?.id || targetId;
+  const urlSession = matched ||
+    initialMatches || {
+      id: effectiveId,
+      engine: eng,
+      sessionId: sid,
+      ...(route.deviceId ? { deviceId: route.deviceId } : {}),
+    };
+  const seedSession = matched
+    ? { ...matched, timeline: [] }
+    : {
+        id: effectiveId,
+        engine: eng,
+        sessionId: sid,
+        ...(route.deviceId ? { deviceId: route.deviceId } : {}),
+        title: untitledLabel,
+        status: "running",
+        canReply: Boolean(canReply),
+        timeline: [],
+        _coldDeepLinkPending: true,
+      };
+  return {
+    targetId: effectiveId,
+    matched,
+    initialDetail: initialMatches,
+    urlSession,
+    seedSession,
+    mobileDetailOpen: true,
+    needsDirectFetch: !initialMatches,
+  };
+}
+
 /**
  * Manage synthetic history entries for mobile/tablet layers with re-entrancy lock and coalesced sync.
  */
@@ -382,7 +503,10 @@ export function createMobileHistoryController({
       };
 
       if (committedStack.length === 0) {
-        if (targetPath && curPath !== targetPath) {
+        const needsStateStamp =
+          Boolean(routeOp.replace) &&
+          (curHist?.lmcpDetail !== routeOp.sessionId || Boolean(curHist?.lmcpFromList) !== nextRouteState.lmcpFromList);
+        if (targetPath && (curPath !== targetPath || needsStateStamp)) {
           const fn = routeOp.replace ? history.replaceState : history.pushState;
           try {
             fn.call(history, nextRouteState, "", targetPath);

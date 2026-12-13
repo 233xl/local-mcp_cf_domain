@@ -430,6 +430,8 @@ test("rotating secret key immediately revokes old secret, OAuth tokens/codes, UI
   const setCookie = uiLoginRes.headers.get("set-cookie") || "";
   const cookiePair = setCookie.split(";")[0];
   assert.ok(cookiePair.startsWith("lmcp_ui_sess="));
+  assert.match(setCookie, /;\s*SameSite=Lax\b/i);
+  assert.doesNotMatch(setCookie, /;\s*SameSite=Strict\b/i);
 
   let sseConnectedResolve;
   const sseConnectedPromise = new Promise((r) => {
