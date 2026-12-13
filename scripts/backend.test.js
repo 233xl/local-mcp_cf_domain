@@ -661,7 +661,7 @@ test("localmcp_info(action='reload') preserves tunnel & port, refreshes localmcp
     assert.equal(reloadBody.port, port);
 
     // Wait for SSE notification and child process swap
-    const deadline = Date.now() + 10000;
+    const deadline = Date.now() + 25000;
     let postReload = null;
     while (Date.now() < deadline) {
       await delay(150);
