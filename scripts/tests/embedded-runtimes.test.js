@@ -719,10 +719,14 @@ test("Multi-DataDir OpenCode aggregation deduplicates overlapping paths/sessions
   const localAppData = path.join(dir, "LocalAppData");
   const appData = path.join(dir, "RoamingAppData");
   const customXdgData = path.join(dir, "custom-xdg-data");
+  const defaultConfigHome = path.join(home, ".config");
   const customXdgConfig = path.join(dir, "custom-xdg-config");
+  const customXdgCache = path.join(dir, "custom-xdg-cache");
+  const envConfigHome = plat === "linux" ? defaultConfigHome : customXdgConfig;
   const globalBinDir = path.join(dir, "global-bin");
   await mkdir(globalBinDir, { recursive: true });
-  await mkdir(path.join(customXdgConfig, "opencode"), { recursive: true });
+  await mkdir(path.join(envConfigHome, "opencode"), { recursive: true });
+  await mkdir(customXdgCache, { recursive: true });
 
   const globalBin = path.join(globalBinDir, plat === "win32" ? "opencode.cmd" : "opencode");
   await writeFile(globalBin, plat === "win32" ? "@echo off\r\n" : "#!/bin/sh\nexit 0\n", "utf8");
@@ -806,8 +810,8 @@ test("Multi-DataDir OpenCode aggregation deduplicates overlapping paths/sessions
   const multiEnv = {
     ...overlapEnv,
     XDG_DATA_HOME: customXdgData,
-    XDG_CONFIG_HOME: customXdgConfig,
-    LOCALMCP_DISABLE_EVERYTHING_PROBE: "1",
+    XDG_CONFIG_HOME: envConfigHome,
+    XDG_CACHE_HOME: customXdgCache,
   };
   const multiLocs = discoverOpenCodeLocations({ home, env: multiEnv });
   assert.ok(multiLocs.some((l) => l.kind === "env" && l.dataHome === customXdgData));
@@ -852,7 +856,8 @@ test("Multi-DataDir OpenCode aggregation deduplicates overlapping paths/sessions
 
   assert.equal(spawned[2].bin, globalBin);
   assert.equal(spawned[2].env?.XDG_DATA_HOME, customXdgData);
-  assert.equal(spawned[2].env?.XDG_CONFIG_HOME, customXdgConfig);
+  assert.equal(spawned[2].env?.XDG_CONFIG_HOME, envConfigHome);
+  assert.equal(spawned[2].env?.XDG_CACHE_HOME, customXdgCache);
 
   assert.equal(spawned[3].bin, globalBin);
   assert.equal(spawned[3].env?.XDG_DATA_HOME, defaultDataHome);
