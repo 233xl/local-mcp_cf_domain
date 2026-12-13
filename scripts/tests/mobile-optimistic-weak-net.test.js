@@ -455,22 +455,41 @@ with sync_playwright() as p:
     page.wait_for_selector('.topbar-more-popover .topbar-more-net-card', timeout=3000)
     pop_bounds = page.evaluate("""() => {
         const pops = document.querySelectorAll('.topbar-more-popover');
-        const card = pops[0]?.querySelector('.topbar-more-net-card');
-        const r = pops[0]?.getBoundingClientRect();
+        const pop = pops[0];
+        const card = pop?.querySelector('.topbar-more-net-card');
+        const protoEl = card?.querySelector('.topbar-more-net-proto');
+        const protoLabelEl = card?.querySelector('[data-net-field="proto"]');
+        const probeBtn = card?.querySelector('[data-action="probe-link-rtt"]');
+        const quotaBtn = pop?.querySelector('[data-action="open-quota"]');
+        const themeBtn = pop?.querySelector('[data-action="toggle-theme"]');
+        const logoutBtn = pop?.querySelector('[data-action="logout"]');
+        const follows = (a, b) => Boolean(a && b && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));
+        const r = pop?.getBoundingClientRect();
         return {
             count: pops.length,
             hasCard: Boolean(card),
-            protoText: card?.querySelector('[data-net-field="proto"]')?.textContent?.trim() || '',
+            hasGoldProbe: Boolean(probeBtn && probeBtn.classList.contains('btn-gold')),
+            orderOk: follows(quotaBtn, card) && follows(themeBtn, card) && (!logoutBtn || follows(card, logoutBtn)),
+            protoText: protoLabelEl?.textContent?.trim() || '',
+            lastText: card?.querySelector('[data-net-field="last"]')?.textContent?.trim() || '',
+            avgText: card?.querySelector('[data-net-field="avg"]')?.textContent?.trim() || '',
+            protoClipped: protoEl ? protoEl.scrollWidth > protoEl.clientWidth + 1 : true,
+            labelClipped: protoLabelEl ? protoLabelEl.scrollWidth > protoLabelEl.clientWidth + 1 : true,
+            cardClipped: card ? card.scrollWidth > card.clientWidth + 1 : true,
+            popClipped: pop ? pop.scrollWidth > pop.clientWidth + 1 : true,
             left: r?.left ?? -1,
             right: r?.right ?? 9999,
             vw: window.innerWidth,
         };
     }""")
     assert pop_bounds["count"] == 1 and pop_bounds["hasCard"], f"Expected single ... menu with net card, got {pop_bounds}"
+    assert not pop_bounds["hasGoldProbe"] and pop_bounds["orderOk"], f"Menu hierarchy/quiet CTA violation: {pop_bounds}"
+    assert pop_bounds["protoText"] == "WebSocket 直连", f"Expected full concise ZH label, got {pop_bounds}"
+    assert not (pop_bounds["protoClipped"] or pop_bounds["labelClipped"] or pop_bounds["cardClipped"] or pop_bounds["popClipped"]), f"Menu clipped: {pop_bounds}"
     assert 0 <= pop_bounds["left"] and pop_bounds["right"] <= pop_bounds["vw"], f"More menu out of bounds: {pop_bounds}"
     page.wait_for_selector('.topbar-more-net-card [data-action="probe-link-rtt"]:not([disabled])', timeout=4000)
     page.click('.topbar-more-net-card [data-action="probe-link-rtt"]')
-    # Menu must remain open during and after active probe; RTT must update to >=350ms from 550ms delayed /api/ui/ping
+    # Menu must remain open during and after active probe; RTT reflects fast WS link (<200ms) despite 550ms list API delay
     page.wait_for_function("""() => {
         const card = document.querySelector('.topbar-more-net-card');
         if (!card) return false;
@@ -479,6 +498,8 @@ with sync_playwright() as p:
         return Boolean(btn && !btn.disabled && last.endsWith('ms') && !last.startsWith('--'));
     }""", timeout=6000)
     probed_last = page.evaluate("""() => document.querySelector('.topbar-more-net-card [data-net-field="last"]')?.textContent?.trim() || ''""")
+    probed_ms = int(probed_last[:-2]) if probed_last.endswith("ms") else 9999
+    assert probed_ms < 200, f"Expected true WS link RTT <200ms unaffected by 550ms list API, got {probed_last}"
     page.click('.topbar-actions [data-action="toggle-topbar-menu"]')
 
     view_switch = page.evaluate("""() => {
