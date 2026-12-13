@@ -286,10 +286,10 @@ export function createCliProcessInspector(processLabel) {
 
 export function createCliProcessCanceller({ remoteStopFromPid = false } = {}) {
   return async function cancel(task, reason = "") {
+    const killed = task.pid ? await killProcessTree(task.pid) : false;
     if (task?.logPath) {
       appendTaskLogEvent(task.logPath, "cancel", reason || "Cancelled by caller");
     }
-    const killed = task.pid ? await killProcessTree(task.pid) : false;
     return {
       processKilled: killed,
       remoteStopSupported: remoteStopFromPid ? Boolean(task.pid) : true,
