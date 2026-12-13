@@ -214,6 +214,207 @@ export async function verifyPackagedDesktopSmoke({ exePath, label = "packaged-de
   }
 }
 
+async function terminateProcessTree(child) {
+  if (!child || child.exitCode !== null) return;
+  const closed = new Promise((resolve) => {
+    child.once("close", () => resolve());
+    setTimeout(resolve, 4000);
+  });
+  try {
+    if (process.platform === "win32" && child.pid) {
+      try {
+        execFileSync("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], {
+          stdio: "ignore",
+          windowsHide: true,
+          timeout: 5000,
+        });
+      } catch {}
+    } else if (child.pid) {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+      }
+    }
+  } catch {}
+  await closed;
+}
+
+async function waitForJsonCondition(filePath, predicate, { timeoutMs = 20000, child = null, label = "state" } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let lastRaw = "";
+  while (Date.now() < deadline) {
+    if (child && child.exitCode !== null) {
+      throw new Error(`[${label}] Process exited early with code ${child.exitCode} while waiting for ${filePath}`);
+    }
+    if (fs.existsSync(filePath)) {
+      try {
+        lastRaw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+        const parsed = JSON.parse(lastRaw);
+        if (predicate(parsed)) {
+          return parsed;
+        }
+      } catch {}
+    }
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  throw new Error(`[${label}] Timed out waiting for ${filePath}; last=${lastRaw || "<missing>"}`);
+}
+
+export async function verifyPackagedHotRelaunchBootLifecycle({
+  exePath,
+  prefixArgs = [],
+  expectedVersion,
+  label = "packaged-desktop",
+}) {
+  assert.ok(fs.existsSync(exePath), `[${label}] Missing desktop executable: ${exePath}`);
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "localmcp-e2e-hotboot-"));
+  const dataDirHealthy = path.join(tmpRoot, "data-healthy");
+  const dataDirCrash = path.join(tmpRoot, "data-crash");
+  const coordDir = path.join(tmpRoot, "coord");
+  fs.mkdirSync(dataDirHealthy, { recursive: true });
+  fs.mkdirSync(dataDirCrash, { recursive: true });
+  fs.mkdirSync(coordDir, { recursive: true });
+
+  const spawnIsolated = (args, extraEnv = {}) => {
+    const childEnv = { ...process.env, ...extraEnv };
+    delete childEnv.ELECTRON_RUN_AS_NODE;
+    delete childEnv.LOCAL_MCP_HOT_OVERRIDE_ACTIVE;
+    delete childEnv.LOCAL_MCP_BUNDLED_APP_DIR;
+    delete childEnv.LOCAL_MCP_SMOKE_DATA_DIR;
+    return spawn(exePath, [...prefixArgs, ...args], {
+      cwd: path.dirname(exePath),
+      env: childEnv,
+      detached: process.platform !== "win32",
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+  };
+
+  try {
+    // 1. Normal --hot-relaunch --silent via LOCAL_MCP_DATA_DIR transitions to healthy and never trips circuit
+    const healthyPathA = hotUpdater.getBootHealthPath(dataDirHealthy);
+    const procA = spawnIsolated(["--hot-relaunch", "--silent"], {
+      LOCAL_MCP_DATA_DIR: dataDirHealthy,
+      LOCAL_MCP_COORD_DIR: coordDir,
+      LOCAL_MCP_BOOT_HEALTHY_MS: "700",
+    });
+    let stateA = null;
+    try {
+      stateA = await waitForJsonCondition(
+        healthyPathA,
+        (d) => d && d.healthy === true && d.consecutiveCrashes === 0 && d.circuitTripped === false,
+        { timeoutMs: 25000, child: procA, label: `${label}:healthy-env` }
+      );
+    } finally {
+      await terminateProcessTree(procA);
+    }
+    assert.equal(stateA.healthy, true);
+    assert.equal(stateA.consecutiveCrashes, 0);
+    assert.equal(hotUpdater.isUpdateBlockedByCircuit(dataDirHealthy, expectedVersion).blocked, false);
+
+    // 2. Second normal --hot-relaunch --silent via --user-data-dir reuses isolated dir without false crash trip
+    const envWithoutDataDir = { ...process.env };
+    delete envWithoutDataDir.LOCAL_MCP_DATA_DIR;
+    const procB = spawn(
+      exePath,
+      [...prefixArgs, "--hot-relaunch", "--silent", `--user-data-dir=${dataDirHealthy}`],
+      {
+        cwd: path.dirname(exePath),
+        env: (() => {
+          const e = {
+            ...envWithoutDataDir,
+            LOCAL_MCP_COORD_DIR: coordDir,
+            LOCAL_MCP_BOOT_HEALTHY_MS: "700",
+          };
+          delete e.ELECTRON_RUN_AS_NODE;
+          delete e.LOCAL_MCP_HOT_OVERRIDE_ACTIVE;
+          delete e.LOCAL_MCP_BUNDLED_APP_DIR;
+          delete e.LOCAL_MCP_SMOKE_DATA_DIR;
+          return e;
+        })(),
+        detached: process.platform !== "win32",
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      }
+    );
+    let stateB = null;
+    try {
+      stateB = await waitForJsonCondition(
+        healthyPathA,
+        (d) => d && d.healthy === true && Number(d.healthyAt) > Number(stateA.healthyAt) && d.consecutiveCrashes === 0,
+        { timeoutMs: 25000, child: procB, label: `${label}:healthy-cli-arg` }
+      );
+    } finally {
+      await terminateProcessTree(procB);
+    }
+    assert.equal(stateB.consecutiveCrashes, 0);
+    assert.equal(stateB.circuitTripped, false);
+    assert.equal(hotUpdater.isUpdateBlockedByCircuit(dataDirHealthy, expectedVersion).blocked, false);
+
+    // 3. Consecutive abnormal terminations before healthy boot count 0 -> 1 -> 2 -> 3 and trip circuit
+    const crashHealthPath = hotUpdater.getBootHealthPath(dataDirCrash);
+    const circuitPath = hotUpdater.getUpdateCircuitPath(dataDirCrash);
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const pCrash = spawnIsolated(["--hot-relaunch", "--silent"], {
+        LOCAL_MCP_DATA_DIR: dataDirCrash,
+        LOCAL_MCP_COORD_DIR: coordDir,
+        LOCAL_MCP_BOOT_HEALTHY_MS: "60000",
+      });
+      try {
+        const bootRec = await waitForJsonCondition(
+          crashHealthPath,
+          (d) =>
+            d &&
+            d.healthy === false &&
+            d.isHotRelaunch === true &&
+            d.consecutiveCrashes === attempt &&
+            d.circuitTripped === false,
+          { timeoutMs: 25000, child: pCrash, label: `${label}:crash-${attempt + 1}` }
+        );
+        assert.equal(bootRec.consecutiveCrashes, attempt);
+      } finally {
+        await terminateProcessTree(pCrash);
+      }
+    }
+    assert.equal(hotUpdater.isUpdateBlockedByCircuit(dataDirCrash, expectedVersion).blocked, false);
+
+    const pTrip = spawnIsolated(["--hot-relaunch", "--silent"], {
+      LOCAL_MCP_DATA_DIR: dataDirCrash,
+      LOCAL_MCP_COORD_DIR: coordDir,
+      LOCAL_MCP_BOOT_HEALTHY_MS: "60000",
+    });
+    try {
+      const trippedBoot = await waitForJsonCondition(
+        crashHealthPath,
+        (d) => d && d.healthy === false && d.consecutiveCrashes === 3 && d.circuitTripped === true,
+        { timeoutMs: 25000, child: pTrip, label: `${label}:crash-trip` }
+      );
+      assert.equal(trippedBoot.consecutiveCrashes, 3);
+      assert.equal(trippedBoot.circuitTripped, true);
+      const trippedCircuit = await waitForJsonCondition(
+        circuitPath,
+        (c) => Boolean(c?.versions?.[expectedVersion]?.circuitOpen),
+        { timeoutMs: 10000, child: pTrip, label: `${label}:circuit-file` }
+      );
+      assert.equal(trippedCircuit.versions[expectedVersion].circuitOpen, true);
+      assert.equal(hotUpdater.isUpdateBlockedByCircuit(dataDirCrash, expectedVersion).circuitOpen, true);
+    } finally {
+      await terminateProcessTree(pTrip);
+    }
+
+    console.log(
+      `[verify-e2e] OK ${label} real --hot-relaunch --silent boot-state healthy & 3-crash circuit (${path.basename(exePath)})`
+    );
+  } finally {
+    try {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch {}
+  }
+}
+
 export function verifyLegacyHotUpdateCleanupSafety(bundledAppDir) {
   const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "localmcp-e2e-clean-"));
   const targetDir = fs.mkdtempSync(path.join(os.tmpdir(), "localmcp-e2e-target-"));
@@ -776,6 +977,11 @@ async function main() {
     });
     await verifyPackagedDesktopSmoke({
       exePath: opts.exe,
+      label: `${opts.platform}-desktop`,
+    });
+    await verifyPackagedHotRelaunchBootLifecycle({
+      exePath: opts.exe,
+      expectedVersion,
       label: `${opts.platform}-desktop`,
     });
   }

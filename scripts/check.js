@@ -21,6 +21,30 @@ for (const file of files) {
 }
 
 const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+const discoveredTestFiles = sources("scripts")
+  .map((f) => f.replace(/\\/g, "/"))
+  .filter((f) => /\.test\.js$/.test(f))
+  .sort();
+const testScriptTokens = String(pkg.scripts?.test || "")
+  .trim()
+  .split(/\s+/)
+  .map((s) => s.replace(/\\/g, "/").replace(/^\.\//, ""))
+  .filter((s) => /^scripts\/.*\.test\.js$/.test(s));
+const registeredTestSet = new Set(testScriptTokens);
+const unregisteredTests = discoveredTestFiles.filter((f) => !registeredTestSet.has(f));
+if (unregisteredTests.length > 0) {
+  console.error(
+    `Test Registration Gate failed: unregistered .test.js file(s) missing from package.json scripts.test:\n  - ${unregisteredTests.join("\n  - ")}`
+  );
+  process.exit(1);
+}
+const missingRegisteredTests = testScriptTokens.filter((f) => !existsSync(f));
+if (missingRegisteredTests.length > 0) {
+  console.error(
+    `Test Registration Gate failed: package.json scripts.test references missing file(s):\n  - ${missingRegisteredTests.join("\n  - ")}`
+  );
+  process.exit(1);
+}
 const ver = String(pkg.version || "").trim();
 for (const doc of ["README.md", "docs/README_ZH.md", "docs/README_JA.md"]) {
   if (!existsSync(doc)) continue;

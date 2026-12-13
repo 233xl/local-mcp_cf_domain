@@ -5,6 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { createAgentHub } from "../src/agents/hub.js";
 import { createAuditLogger } from "../src/core/audit.js";
@@ -12,7 +13,7 @@ import { createAuthService } from "../src/core/auth.js";
 import { createRuntimeConfig } from "../src/core/config.js";
 import { createUiRouter } from "../src/ui/api.js";
 
-const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..");
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const SUB_13PX_RE = /font-size:\s*(?:1[0-2](?:\.\d+)?|[0-9](?:\.\d+)?)\s*px/gi;
 const ANY_PX_RADIUS_RE = /border-radius:\s*([0-9]+(?:\.[0-9]+)?)\s*px/gi;
@@ -28,9 +29,26 @@ function findOversizedPxRadii(cssText) {
   return hits;
 }
 
-function runPythonAsync(args, timeoutMs = 90000) {
+function resolvePythonPlaywrightBin() {
+  const candidates = process.platform === "win32" ? ["python", "py"] : ["python3", "python"];
+  for (const bin of candidates) {
+    const probeArgs = bin === "py" ? ["-3", "-c", "import playwright; print('ok')"] : ["-c", "import playwright; print('ok')"];
+    const probe = spawnSync(bin, probeArgs, {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 15000,
+    });
+    if (probe.status === 0 && String(probe.stdout || "").includes("ok")) {
+      return bin;
+    }
+  }
+  return "";
+}
+
+function runPythonAsync(bin, args, timeoutMs = 90000) {
   return new Promise((resolve) => {
-    const child = spawn("python", args, {
+    const finalArgs = bin === "py" ? ["-3", ...args] : args;
+    const child = spawn(bin, finalArgs, {
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -118,12 +136,9 @@ test("Web UI gate enforces modular 64px grid tokens, >=13px font floor, <=3px bo
 });
 
 test("Web Console Playwright 7-viewport x 3-locale alignment, overflow, computed font >=13px, and modal gate", async (t) => {
-  const pyProbe = spawnSync("python", ["-c", "import playwright; print('ok')"], {
-    encoding: "utf8",
-    windowsHide: true,
-    timeout: 15000,
-  });
-  if (pyProbe.status !== 0 || !String(pyProbe.stdout || "").includes("ok")) {
+  const pyBin = resolvePythonPlaywrightBin();
+  if (!pyBin) {
+    t.skip("Python playwright package is unavailable in this environment");
     return;
   }
 
@@ -537,8 +552,9 @@ with sync_playwright() as p:
     print("PLAYWRIGHT_LAYOUT_GATE_OK")
 `;
 
-  const pyRes = await runPythonAsync(["-c", pyScript, origin, sessionUrl, cookiePair], 90000);
+  const pyRes = await runPythonAsync(pyBin, ["-c", pyScript, origin, sessionUrl, cookiePair], 90000);
   if (String(pyRes.stdout || "").includes("NO_BROWSER")) {
+    t.skip("Playwright Chromium/Edge/Chrome browser binary is unavailable in this environment");
     return;
   }
   assert.equal(pyRes.status, 0, `Playwright layout gate failed:\nSTDOUT:\n${pyRes.stdout}\nSTDERR:\n${pyRes.stderr}`);

@@ -16,9 +16,13 @@ permissions:
 
 jobs:
   verify:
-    name: Check, Test & UI Build (ubuntu-latest)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    name: Check, Test & UI Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -37,8 +41,8 @@ jobs:
       - name: Build desktop renderer UI
         run: npm run desktop:ui
 
-      - name: Syntax check all source and desktop scripts
+      - name: Syntax check & test registration gate
         run: npm run check
 
-      - name: Run automated backend and migration tests
+      - name: Run automated test suite
         run: npm test

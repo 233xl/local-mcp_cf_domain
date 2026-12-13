@@ -80,6 +80,7 @@ const {
   launchWindowsUninstallScript,
   markBootHealthy,
   recordBootAttempt,
+  evaluateBootCrashCircuit,
   recordUpdateApplyFailure,
   recordUpdateApplySuccess,
   resolveMacAppBundlePath,
@@ -124,11 +125,34 @@ const IS_HOT_RELAUNCH = process.argv.includes("--hot-relaunch");
 const IS_RECONNECT_ONCE = process.argv.includes("--reconnect-once");
 const IS_SHOW_WINDOW = process.argv.includes("--show-window");
 
+function parseUserDataDirArg(argv = process.argv) {
+  const list = Array.isArray(argv) ? argv : [];
+  for (let i = 0; i < list.length; i += 1) {
+    const arg = String(list[i] || "");
+    if (arg.startsWith("--user-data-dir=")) {
+      return arg.slice("--user-data-dir=".length).trim();
+    }
+    if (arg === "--user-data-dir" && i + 1 < list.length) {
+      return String(list[i + 1] || "").trim();
+    }
+  }
+  return "";
+}
+
+function resolveBootHealthyDelayMs(env = process.env) {
+  const raw = Number(env?.LOCAL_MCP_BOOT_HEALTHY_MS);
+  if (Number.isFinite(raw) && raw >= 200 && raw <= 60_000) {
+    return Math.round(raw);
+  }
+  return 15_000;
+}
+
 // Fix userData to a pure-ASCII, space-free directory (%APPDATA%\local-mcp / ~/Library/Application Support/local-mcp),
 // and isolate --smoke-test into a disposable temp folder so smoke runs never collide with a live desktop instance.
 app.setName(APP_DISPLAY_NAME);
 const DEFAULT_USER_DATA_DIR = path.join(app.getPath("appData"), "local-mcp");
 const MULTI_INSTANCE_ARGS = parseDesktopMultiInstanceArgs(process.argv, process.env);
+const CLI_USER_DATA_DIR = parseUserDataDirArg(process.argv);
 let SMOKE_EPHEMERAL_DIR = "";
 let FIXED_USER_DATA_DIR = DEFAULT_USER_DATA_DIR;
 let FIXED_DATA_DIR_OVERRIDE = "";
@@ -175,6 +199,11 @@ if (IS_SMOKE_TEST) {
   FIXED_USER_DATA_DIR = customDataDir;
   FIXED_DATA_DIR_OVERRIDE = customDataDir;
   fs.mkdirSync(FIXED_USER_DATA_DIR, { recursive: true });
+} else if (CLI_USER_DATA_DIR) {
+  const customCliDataDir = path.resolve(CLI_USER_DATA_DIR);
+  FIXED_USER_DATA_DIR = customCliDataDir;
+  FIXED_DATA_DIR_OVERRIDE = customCliDataDir;
+  fs.mkdirSync(FIXED_USER_DATA_DIR, { recursive: true });
 } else if (IS_PORTABLE_MODE) {
   FIXED_USER_DATA_DIR = path.join(EXE_DIR, "data");
   fs.mkdirSync(FIXED_USER_DATA_DIR, { recursive: true });
@@ -191,7 +220,7 @@ if (process.platform === "win32") {
 
 function resolveRuntimePaths() {
   let migrationResult = null;
-  if (!IS_PORTABLE_MODE && !IS_DEV_REPO && !IS_SMOKE_TEST) {
+  if (!IS_PORTABLE_MODE && !IS_DEV_REPO && !IS_SMOKE_TEST && !FIXED_DATA_DIR_OVERRIDE) {
     try {
       migrationResult = migrateLegacyUserData({
         appDataDir: app.getPath("appData"),
@@ -296,6 +325,9 @@ class McpDesktopApplication {
     this.win = null;
     this.tray = null;
     this.quitting = false;
+    this.quittingFromFatal = false;
+    this.bootHealthyEligible = false;
+    this.bootHealthyMarked = false;
     this.disposedDone = false;
     this.startedAtMs = Date.now();
     this.initialUpdatePollTimer = null;
@@ -332,7 +364,7 @@ class McpDesktopApplication {
       isBundled: paths.isBundled,
       mode: paths.mode,
       instanceId: FIXED_INSTANCE_ID,
-      isIsolatedInstance: Boolean(FIXED_INSTANCE_ID),
+      isIsolatedInstance: Boolean(FIXED_INSTANCE_ID || FIXED_DATA_DIR_OVERRIDE),
     });
     this.runtime.setPerformanceContext(STARTUP_PERF.hardwareProfile);
     activeRuntimeForErrors = this.runtime;
@@ -564,9 +596,22 @@ class McpDesktopApplication {
     this.registerIpcHandlers();
     this.bindRuntimeEvents();
     if (!IS_SMOKE_TEST) {
-      recordBootAttempt(this.runtimePaths.dataDir, this.runtime.appVersion, {
+      const bootAttempt = recordBootAttempt(this.runtimePaths.dataDir, this.runtime.appVersion, {
         isHotRelaunch: IS_HOT_RELAUNCH,
       });
+      if (bootAttempt.circuitTripped) {
+        const circuitRes = evaluateBootCrashCircuit({
+          dataDir: this.runtimePaths.dataDir,
+          version: this.runtime.appVersion,
+          consecutiveCrashes: bootAttempt.consecutiveCrashes,
+          execPath: process.execPath,
+          mode: this.runtimePaths.mode,
+        });
+        this.runtime.writeAppLog(
+          "warn",
+          `Boot crash circuit tripped after ${bootAttempt.consecutiveCrashes} consecutive crashes (lkg=${circuitRes.lkgCandidate || "none"})`
+        );
+      }
     }
     const postUpdate = consumePostUpdateMarker(this.runtimePaths.dataDir);
     const forceVisible =
@@ -597,8 +642,11 @@ class McpDesktopApplication {
     await this.runtime.initialize();
     this.updateTray(this.runtime.getSnapshot());
     if (!IS_SMOKE_TEST) {
+      this.bootHealthyEligible = true;
+      const healthyDelayMs = resolveBootHealthyDelayMs(process.env);
       const healthyTimer = setTimeout(() => {
         if (!this.quitting) {
+          this.bootHealthyMarked = true;
           markBootHealthy(this.runtimePaths.dataDir, this.runtime.appVersion);
           recordUpdateApplySuccess(this.runtimePaths.dataDir, this.runtime.appVersion);
           try {
@@ -608,9 +656,9 @@ class McpDesktopApplication {
             });
           } catch {}
         }
-      }, 15_000);
+      }, healthyDelayMs);
       healthyTimer.unref?.();
-      if (this.runtimePaths.mode === "installed") {
+      if (this.runtimePaths.mode === "installed" && !FIXED_DATA_DIR_OVERRIDE) {
         if (this.runtime.settings.launchAtStartup) {
           this.applyAutoLaunchSetting(true, this.runtime.settings.silentStartup);
         }
@@ -2262,6 +2310,10 @@ async function doOpenDir(){
   async performAppRelaunch({ relaunchArgs = [] } = {}) {
     this.quitting = true;
     this.disposedDone = true;
+    if (!IS_SMOKE_TEST && this.bootHealthyEligible && !this.bootHealthyMarked && !this.quittingFromFatal) {
+      this.bootHealthyMarked = true;
+      markBootHealthy(this.runtimePaths.dataDir, this.runtime.appVersion);
+    }
     this.clearAutoUpdateTimers();
     this.rendererWatcher?.close?.();
     await this.runtime.dispose().catch(() => {});
@@ -2772,6 +2824,10 @@ if (gotSingleInstanceLock) {
       event.preventDefault();
       desktopApp.quitting = true;
       desktopApp.disposedDone = true;
+      if (!IS_SMOKE_TEST && desktopApp.bootHealthyEligible && !desktopApp.bootHealthyMarked && !desktopApp.quittingFromFatal) {
+        desktopApp.bootHealthyMarked = true;
+        markBootHealthy(desktopApp.runtimePaths.dataDir, desktopApp.runtime.appVersion);
+      }
       desktopApp.cancelTrayMemoryReclaim?.();
       desktopApp.cleanupPowerMonitorEvents?.();
       clearTimeout(desktopApp.gpuHealthyTimer);

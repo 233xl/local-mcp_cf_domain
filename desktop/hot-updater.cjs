@@ -640,18 +640,31 @@ function getBootHealthPath(dataDir) {
   return dataDir ? path.join(dataDir, ".mcp-artifacts", "boot-health.json") : "";
 }
 
-function recordBootAttempt(dataDir, version, { isHotRelaunch = false, nowMs = Date.now() } = {}) {
+function readBootHealthState(dataDir) {
   const fp = getBootHealthPath(dataDir);
-  if (!fp) return { consecutiveCrashes: 0 };
+  const raw = fp ? readJsonSafe(fp) : null;
+  if (!raw || typeof raw !== "object") return null;
+  return raw;
+}
+
+function recordBootAttempt(
+  dataDir,
+  version,
+  { isHotRelaunch = false, nowMs = Date.now(), maxFailures = 3 } = {}
+) {
+  const fp = getBootHealthPath(dataDir);
+  if (!fp) return { consecutiveCrashes: 0, circuitTripped: false };
   const prev = readJsonSafe(fp) || {};
   const prevHealthy = prev.healthy !== false;
   const consecutiveCrashes = prevHealthy ? 0 : (Number(prev.consecutiveCrashes) || 0) + 1;
+  const circuitTripped = consecutiveCrashes >= maxFailures;
   const next = {
     version: String(version || ""),
     isHotRelaunch: Boolean(isHotRelaunch),
     healthy: false,
     startedAt: nowMs,
     consecutiveCrashes,
+    circuitTripped,
   };
   writeJsonAtomicSafe(fp, next);
   return next;
@@ -665,8 +678,87 @@ function markBootHealthy(dataDir, version, { nowMs = Date.now() } = {}) {
     healthy: true,
     healthyAt: nowMs,
     consecutiveCrashes: 0,
+    circuitTripped: false,
   };
   writeJsonAtomicSafe(fp, next);
+}
+
+function findLkgRollbackCandidate({
+  execPath = process.execPath,
+  mode = "installed",
+  platform = process.platform,
+} = {}) {
+  if (!execPath) return "";
+  if (platform === "win32") {
+    const installDir = path.win32.dirname(path.win32.resolve(String(execPath)));
+    const candidates = [path.win32.join(installDir, "resources", "app.lkg")];
+    if (mode === "portable") {
+      candidates.push(path.win32.join(installDir, ".LocalMCP-lkg"));
+    } else {
+      candidates.push(path.win32.join(path.win32.dirname(installDir), "LocalMCP.lkg"));
+    }
+    for (const candidate of candidates) {
+      try {
+        if (fs.existsSync(candidate)) return candidate;
+      } catch {}
+    }
+    return "";
+  }
+  if (platform === "darwin") {
+    const appBundle = resolveMacAppBundlePath(execPath);
+    if (!appBundle) return "";
+    const parent = path.posix.dirname(appBundle);
+    const base = path.posix.basename(appBundle);
+    try {
+      const entries = fs.readdirSync(parent, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isDirectory() && entry.name.startsWith(`${base}.bak`)) {
+          return path.posix.join(parent, entry.name);
+        }
+      }
+    } catch {}
+  }
+  return "";
+}
+
+function evaluateBootCrashCircuit({
+  dataDir,
+  version,
+  consecutiveCrashes = 0,
+  maxFailures = 3,
+  execPath = process.execPath,
+  mode = "installed",
+  platform = process.platform,
+  nowMs = Date.now(),
+  reason = "consecutive_boot_crashes",
+} = {}) {
+  const crashes = Number(consecutiveCrashes) || 0;
+  if (!dataDir || crashes < maxFailures) {
+    return { tripped: false, consecutiveCrashes: crashes, lkgCandidate: "", circuitEntry: null };
+  }
+  const ver = String(version || "").replace(/^v/i, "").trim();
+  let circuitEntry = null;
+  if (ver) {
+    const state = readUpdateCircuitState(dataDir);
+    const prev = state.versions[ver] || {};
+    const failedAttempts = Math.max(Number(prev.failedAttempts) || 0, maxFailures);
+    circuitEntry = {
+      failedAttempts,
+      lastFailedAt: nowMs,
+      nextRetryAfter: Number.MAX_SAFE_INTEGER,
+      lastReason: String(reason || "consecutive_boot_crashes"),
+      circuitOpen: true,
+    };
+    state.versions[ver] = circuitEntry;
+    writeJsonAtomicSafe(getUpdateCircuitPath(dataDir), state);
+  }
+  const lkgCandidate = findLkgRollbackCandidate({ execPath, mode, platform });
+  return {
+    tripped: true,
+    consecutiveCrashes: crashes,
+    lkgCandidate,
+    circuitEntry,
+  };
 }
 
 function isSafeIdleWindow({
@@ -3729,8 +3821,11 @@ module.exports = {
   computeDeterministicBucket,
   evaluateRolloutGate,
   getBootHealthPath,
+  readBootHealthState,
   recordBootAttempt,
   markBootHealthy,
+  findLkgRollbackCandidate,
+  evaluateBootCrashCircuit,
   isSafeIdleWindow,
   isLegacyProgramFilesInstall,
   resolveMacAppBundlePath,
