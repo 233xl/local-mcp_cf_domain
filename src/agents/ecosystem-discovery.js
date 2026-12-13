@@ -144,6 +144,7 @@ export function resolveEcosystemPlatformRoots({
   }
 
   if (platform === "darwin") {
+    const allowSysNpm = String(env?.LOCALMCP_DISABLE_SYSTEM_NPM_PROBE || "") !== "1";
     return {
       disabled: false,
       home,
@@ -152,7 +153,7 @@ export function resolveEcosystemPlatformRoots({
       programFilesRoots: [],
       msixPackagesDirs: [],
       shortcutDirs: [],
-      macAppDirs: uniqueDirs(["/Applications", path.join(home, "Applications")]),
+      macAppDirs: uniqueDirs([...(isCustomHome ? [] : ["/Applications"]), path.join(home, "Applications")]),
       linuxAppDirs: [],
       uvToolDirs: uniqueDirs([
         env?.UV_TOOL_DIR,
@@ -164,8 +165,7 @@ export function resolveEcosystemPlatformRoots({
         path.join(home, "Library", "Python", "3.13", "bin"),
         path.join(home, "Library", "Python", "3.12", "bin"),
         path.join(home, "Library", "Python", "3.11", "bin"),
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
+        ...(!isCustomHome && allowSysNpm ? ["/opt/homebrew/bin", "/usr/local/bin"] : []),
       ]),
     };
   }
@@ -185,7 +185,7 @@ export function resolveEcosystemPlatformRoots({
     ]),
     macAppDirs: [],
     linuxAppDirs: uniqueDirs([
-      "/opt",
+      ...(isCustomHome ? [] : ["/opt"]),
       path.join(home, ".local", "opt"),
       path.join(home, "Applications"),
     ]),

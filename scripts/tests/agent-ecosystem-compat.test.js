@@ -64,7 +64,11 @@ test("ecosystem-discovery scans MSIX Factory, Accio multi-account, shortcuts, uv
   const desktopDir = path.join(home, "Desktop");
   await mkdir(desktopDir, { recursive: true });
   const lnkFile = path.join(desktopDir, "Accio.lnk");
-  await writeFile(lnkFile, Buffer.from(`LNK\0${accioExe}\0`, "utf16le"));
+  const mockLnkTarget =
+    process.platform === "win32"
+      ? accioExe
+      : "C:\\Users\\alice\\AppData\\Local\\Programs\\Accio\\versions\\0.39.2\\Accio.exe";
+  await writeFile(lnkFile, Buffer.from(`LNK\0${mockLnkTarget}\0`, "utf16le"));
   assert.ok(extractShortcutTargets(lnkFile).some((p) => p.endsWith("Accio.exe")));
 
   // 2. Factory MSIX LocalCache/Local multi-version sorting -> prefers 0.201.0 over 0.198.1
