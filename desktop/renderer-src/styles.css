@@ -778,7 +778,13 @@
 }
 
 .hg-toast-item {
-  animation: hg-toast-in 120ms ease-out;
+  animation: hg-toast-in 160ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.hg-toast-item.is-leaving {
+  opacity: 0;
+  transform: translate(0, -6px);
+  pointer-events: none;
 }
 
 @keyframes hg-progress-scan {
@@ -1019,7 +1025,7 @@ html.perf-lite .hg-progress-indeterminate::after {
 @keyframes hg-toast-in {
   from {
     opacity: 0;
-    transform: translate(8px, 0);
+    transform: translate(0, -8px);
   }
   to {
     opacity: 1;
