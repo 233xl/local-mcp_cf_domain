@@ -7,6 +7,7 @@
 <p>免登录加密穿透 · 多引擎跨会话编排 · 五档自适应远程工作台 · Everything / Spotlight 毫秒检索 · Cua 无焦点操控</p>
 
 <p>
+  <a href="https://localmcp.net"><img src="https://img.shields.io/badge/Website-localmcp.net-dfb053?labelColor=151412" alt="官方网站" /></a>
   <a href="https://github.com/ssesweb/local-mcp/releases/latest"><img src="badges/version.svg" alt="version" /></a>
   <img src="badges/platform.svg" alt="platform" />
   <a href="https://www.npmjs.com/package/localmcp-cli"><img src="https://img.shields.io/npm/v/localmcp-cli?label=npx%20localmcp-cli" alt="npx localmcp-cli" /></a>
@@ -18,11 +19,11 @@
 </p>
 
 <p>
-  <a href="../README.md">English</a> · <strong>简体中文</strong> · <a href="README_JA.md">日本語</a>
+  <a href="../README.md">English</a> · <strong>简体中文</strong> · <a href="README_JA.md">日本語</a> · <a href="https://localmcp.net"><strong>官网 localmcp.net</strong></a>
 </p>
 
 <p>
-  <a href="#下载">立即下载</a> · <a href="#核心能力">核心能力</a> · <a href="#快速使用">快速使用</a> · <a href="#内置工具与技能">内置工具</a> · <a href="https://skillhub.cn/skills/localmcp">SkillHub</a> · <a href="https://clawhub.ai/skills/localmcp">ClawHub</a> · <a href="https://github.com/ssesweb/local-mcp/releases/latest">版本发布</a> · <a href="https://github.com/ssesweb/local-mcp/issues">问题反馈</a>
+  <a href="https://localmcp.net">官方网站</a> · <a href="https://localmcp.net/llms.txt">AI 文档索引 (<code>llms.txt</code>)</a> · <a href="#下载">立即下载</a> · <a href="#核心能力">核心能力</a> · <a href="#快速使用">快速使用</a> · <a href="#内置工具与技能">内置工具</a> · <a href="https://skillhub.cn/skills/localmcp">SkillHub</a> · <a href="https://clawhub.ai/skills/localmcp">ClawHub</a> · <a href="https://github.com/ssesweb/local-mcp/releases/latest">版本发布</a> · <a href="https://github.com/ssesweb/local-mcp/issues">问题反馈</a>
 </p>
 
 </div>
@@ -38,6 +39,8 @@
 <br>
 
 ## 下载
+
+> **官方网站**：[https://localmcp.net](https://localmcp.net) · **AI 文档索引**：[https://localmcp.net/llms.txt](https://localmcp.net/llms.txt)（供 AI Agent 与大模型直读）
 
 ### 桌面端（内置完整运行环境、隧道与索引组件，下载即用）
 
@@ -60,6 +63,8 @@
 <br>
 
 ## 快速使用
+
+> 完整产品介绍与最新下载见官网 [https://localmcp.net](https://localmcp.net)；也可让 AI 助手直读 [https://localmcp.net/llms.txt](https://localmcp.net/llms.txt) 获取结构化文档索引。
 
 ### 1. 启动并复制地址
 

@@ -7,6 +7,7 @@
 <p>ログイン不要トンネル · マルチエンジンセッション協調 · 5段階レスポンシブ リモートワークベンチ · ミリ秒ファイル検索 · Cua 背景デスクトップ操作</p>
 
 <p>
+  <a href="https://localmcp.net"><img src="https://img.shields.io/badge/Website-localmcp.net-dfb053?labelColor=151412" alt="公式サイト" /></a>
   <a href="https://github.com/ssesweb/local-mcp/releases/latest"><img src="badges/version.svg" alt="version" /></a>
   <img src="badges/platform.svg" alt="platform" />
   <a href="https://www.npmjs.com/package/localmcp-cli"><img src="https://img.shields.io/npm/v/localmcp-cli?label=npx%20localmcp-cli" alt="npx localmcp-cli" /></a>
@@ -18,11 +19,11 @@
 </p>
 
 <p>
-  <a href="../README.md">English</a> · <a href="README_ZH.md">简体中文</a> · <strong>日本語</strong>
+  <a href="../README.md">English</a> · <a href="README_ZH.md">简体中文</a> · <strong>日本語</strong> · <a href="https://localmcp.net"><strong>公式サイト localmcp.net</strong></a>
 </p>
 
 <p>
-  <a href="#ダウンロード">ダウンロード</a> · <a href="#コア機能">コア機能</a> · <a href="#使い方">使い方</a> · <a href="#内蔵ツールとスキル">内蔵ツール</a> · <a href="https://skillhub.cn/skills/localmcp">SkillHub</a> · <a href="https://clawhub.ai/skills/localmcp">ClawHub</a> · <a href="https://github.com/ssesweb/local-mcp/releases/latest">リリース一覧</a> · <a href="https://github.com/ssesweb/local-mcp/issues">不具合報告</a>
+  <a href="https://localmcp.net">公式サイト</a> · <a href="https://localmcp.net/llms.txt">AI ドキュメント索引 (<code>llms.txt</code>)</a> · <a href="#ダウンロード">ダウンロード</a> · <a href="#コア機能">コア機能</a> · <a href="#使い方">使い方</a> · <a href="#内蔵ツールとスキル">内蔵ツール</a> · <a href="https://skillhub.cn/skills/localmcp">SkillHub</a> · <a href="https://clawhub.ai/skills/localmcp">ClawHub</a> · <a href="https://github.com/ssesweb/local-mcp/releases/latest">リリース一覧</a> · <a href="https://github.com/ssesweb/local-mcp/issues">不具合報告</a>
 </p>
 
 </div>
@@ -38,6 +39,8 @@
 <br>
 
 ## ダウンロード
+
+> **公式サイト**：[https://localmcp.net](https://localmcp.net) · **AI ドキュメント索引**：[https://localmcp.net/llms.txt](https://localmcp.net/llms.txt)（AI エージェント・LLM 向け）
 
 ### デスクトップ版（ランタイム・トンネル・検索エンジン同梱）
 
@@ -60,6 +63,8 @@ https://raw.githubusercontent.com/ssesweb/local-mcp/main/docs/AGENT_SETUP.md を
 <br>
 
 ## 使い方
+
+> 製品概要と最新ダウンロードは公式サイト [https://localmcp.net](https://localmcp.net) を参照してください。AI アシスタントには [https://localmcp.net/llms.txt](https://localmcp.net/llms.txt) を読み込ませると構造化ドキュメント索引を利用できます。
 
 ### 1. 起動して URL をコピー
 
