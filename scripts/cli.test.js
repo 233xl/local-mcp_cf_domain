@@ -269,7 +269,18 @@ test("Node >= 24 gate rejects Node < 24 and node:sqlite works cleanly across sys
   const req = createRequire(import.meta.url);
   let electronBin = "";
   try {
-    electronBin = req("electron");
+    // Check path.txt before require("electron") because electron@45 triggers spawnSync(install.js) download when missing
+    const electronPkgDir = path.dirname(req.resolve("electron/package.json"));
+    const pathFile = path.join(electronPkgDir, "path.txt");
+    if (process.env.ELECTRON_OVERRIDE_DIST_PATH) {
+      electronBin = path.join(
+        process.env.ELECTRON_OVERRIDE_DIST_PATH,
+        fs.existsSync(pathFile) ? fs.readFileSync(pathFile, "utf8").trim() : "electron"
+      );
+    } else if (fs.existsSync(pathFile)) {
+      const relBin = fs.readFileSync(pathFile, "utf8").trim();
+      if (relBin) electronBin = path.join(electronPkgDir, "dist", relBin);
+    }
   } catch {}
   if (electronBin && fs.existsSync(electronBin)) {
     const eDbPath = path.join(tmpDir, "electron.db");
