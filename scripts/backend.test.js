@@ -17584,8 +17584,66 @@ test("Issue #17: repo-wide windowsHide:true gate, run_command .cmd/bat & Electro
   const cuaPushSrc = await readFile(path.join(root, "src", "agents", "cua-push.js"), "utf8");
   assert.doesNotMatch(cuaPushSrc, /windowsHide\s*:\s*false/);
 
-  // 3. resolveRunCommandInvocation & buildDiagnosticExecution unit assertions (incl. macOS LSUIElement Helper)
-  const { buildWindowsCmdCommandLine, resolveRunCommandInvocation, runPowerShell, spawnCollected } = await import("../src/tools/system.js");
+  // 3. resolveRunCommandInvocation, parsePosixPsTaggedPids, isPosixProcessAlive & buildDiagnosticExecution unit assertions (incl. macOS LSUIElement Helper)
+  const {
+    buildWindowsCmdCommandLine,
+    isPosixProcessAlive,
+    parseLinuxProcStatState,
+    parsePosixPsTaggedPids,
+    resolveRunCommandInvocation,
+    runPowerShell,
+    spawnCollected,
+  } = await import("../src/tools/system.js");
+  assert.deepEqual(
+    parsePosixPsTaggedPids(
+      "  101 /bin/ps eww __LMCP_EXEC_TAG=abc123\n  202 /usr/local/bin/node __LMCP_EXEC_TAG=abc123\n  303 /usr/local/bin/node __LMCP_EXEC_TAG=other",
+      "abc123",
+      { selfPid: 101 }
+    ),
+    [202]
+  );
+  assert.equal(parseLinuxProcStatState("123 (node) S 1 1 1"), "S");
+  assert.equal(parseLinuxProcStatState("456 (Web Content (1)) Z 1 1 1"), "Z");
+  assert.equal(parseLinuxProcStatState(""), "");
+  assert.equal(
+    isPosixProcessAlive(456, {
+      platform: "linux",
+      killFn: () => {},
+      readFileSyncFn: () => "456 (node) Z 1 1 1",
+    }),
+    false
+  );
+  assert.equal(
+    isPosixProcessAlive(456, {
+      platform: "linux",
+      killFn: () => {},
+      readFileSyncFn: () => {
+        const err = new Error("missing");
+        err.code = "ENOENT";
+        throw err;
+      },
+    }),
+    false
+  );
+  assert.equal(
+    isPosixProcessAlive(456, {
+      platform: "linux",
+      killFn: () => {},
+      readFileSyncFn: () => "456 (node) S 1 1 1",
+    }),
+    true
+  );
+  assert.equal(
+    isPosixProcessAlive(456, {
+      platform: "darwin",
+      killFn: () => {
+        const err = new Error("perm");
+        err.code = "EPERM";
+        throw err;
+      },
+    }),
+    true
+  );
   const { buildDiagnosticExecution } = await import("../src/tools/diagnostics.js");
 
   assert.throws(() => buildWindowsCmdCommandLine("npm.cmd", ["ok", "bad\ncmd"]), /newlines or NUL/);
@@ -17702,6 +17760,9 @@ test("Issue #17: repo-wide windowsHide:true gate, run_command .cmd/bat & Electro
 
   // 5. Cross-platform child lifecycle: drain window reaps inherited-pipe & redirected-output orphans vs keep_background:true preserves them
   const isPidUp = (pid) => {
+    if (process.platform !== "win32") {
+      return isPosixProcessAlive(pid);
+    }
     if (!pid || pid <= 0) return false;
     try {
       process.kill(pid, 0);

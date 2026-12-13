@@ -1,7 +1,7 @@
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -87,7 +87,102 @@ async function reapWindowsDescendantsAsync(rootPid, spawnTimeMs = Date.now()) {
   } catch {}
 }
 
-async function killSpawnedTree(child, platform, { spawnTimeMs = Date.now(), childExited = false } = {}) {
+export function parseLinuxProcStatState(statText) {
+  if (!statText) return "";
+  const s = String(statText);
+  const closeIdx = s.lastIndexOf(")");
+  if (closeIdx < 0) return "";
+  const rest = s.slice(closeIdx + 1).trimStart();
+  return rest ? rest[0] : "";
+}
+
+export function isPosixProcessAlive(
+  pid,
+  { platform = process.platform, killFn = process.kill, readFileSyncFn = readFileSync } = {}
+) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    killFn(pid, 0);
+  } catch (err) {
+    if (err && err.code === "EPERM") return true;
+    return false;
+  }
+  if (platform === "linux") {
+    try {
+      const state = parseLinuxProcStatState(readFileSyncFn(`/proc/${pid}/stat`, "utf8"));
+      if (state === "Z" || state === "X" || state === "x") return false;
+    } catch (err) {
+      if (err && (err.code === "ENOENT" || err.code === "ESRCH")) return false;
+    }
+  }
+  return true;
+}
+
+export function parsePosixPsTaggedPids(psOutput, execTag, { selfPid = process.pid } = {}) {
+  if (!psOutput || !execTag) return [];
+  const marker = `__LMCP_EXEC_TAG=${execTag}`;
+  const pids = [];
+  for (const line of String(psOutput).split(/\r?\n/)) {
+    if (!line.includes(marker)) continue;
+    const m = line.trim().match(/^(\d+)\s+/);
+    const cid = m ? Number(m[1]) : 0;
+    if (Number.isInteger(cid) && cid > 1 && cid !== selfPid) {
+      pids.push(cid);
+    }
+  }
+  return pids;
+}
+
+async function reapPosixTaggedDescendantsAsync(execTag, platform = process.platform) {
+  if (!execTag) return [];
+  const candidates = new Set();
+  if (platform === "linux") {
+    try {
+      const marker = Buffer.from(`__LMCP_EXEC_TAG=${execTag}`, "utf8");
+      const entries = await readdir("/proc", { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory() || !/^\d+$/.test(entry.name)) continue;
+        const cid = Number(entry.name);
+        if (!Number.isInteger(cid) || cid <= 1 || cid === process.pid) continue;
+        try {
+          const buf = await readFile(`/proc/${cid}/environ`);
+          if (buf.includes(marker)) candidates.add(cid);
+        } catch {}
+      }
+    } catch {}
+  } else if (platform === "darwin") {
+    try {
+      const safeEnv = { ...process.env };
+      delete safeEnv.__LMCP_EXEC_TAG;
+      const { stdout } = await execFileAsync("/bin/ps", ["eww", "-axo", "pid=,command="], {
+        timeout: 3000,
+        maxBuffer: 8 * 1024 * 1024,
+        windowsHide: true,
+        env: safeEnv,
+      });
+      for (const cid of parsePosixPsTaggedPids(stdout, execTag)) {
+        candidates.add(cid);
+      }
+    } catch {}
+  }
+  const killed = [];
+  for (const cid of candidates) {
+    try {
+      process.kill(cid, "SIGKILL");
+      killed.push(cid);
+    } catch {}
+  }
+  if (killed.length > 0) {
+    const deadline = Date.now() + 1000;
+    while (Date.now() < deadline) {
+      if (!killed.some((cid) => isPosixProcessAlive(cid, { platform }))) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  }
+  return killed;
+}
+
+async function killSpawnedTree(child, platform, { spawnTimeMs = Date.now(), childExited = false, execTag = "" } = {}) {
   const pid = child?.pid;
   if (!pid) return;
   if (platform === "win32") {
@@ -111,6 +206,9 @@ async function killSpawnedTree(child, platform, { spawnTimeMs = Date.now(), chil
     if (!childExited) {
       try { child.kill("SIGKILL"); } catch {}
     }
+  }
+  if (execTag) {
+    await reapPosixTaggedDescendantsAsync(execTag, platform);
   }
 }
 
@@ -149,9 +247,12 @@ export function spawnCollected(
     const detached = platform !== "win32";
     const spawnTimeMs = Date.now();
     const effectiveDrainMs = Math.max(20, Math.min(2000, Number(drainTimeoutMs) || 150));
+    const execTag = !keepBackground && platform !== "win32" ? `lmcp_${randomUUID().replace(/-/g, "")}` : "";
+    const baseEnv = env || process.env;
+    const spawnEnv = execTag ? { ...baseEnv, __LMCP_EXEC_TAG: execTag } : baseEnv;
     const child = spawn(bin, args, {
       cwd,
-      env,
+      env: spawnEnv,
       detached,
       windowsHide: true,
       ...(windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
@@ -220,7 +321,7 @@ export function spawnCollected(
 
     const timer = setTimeout(() => {
       timedOut = true;
-      void killSpawnedTree(child, platform, { spawnTimeMs, childExited: exitCodeValue !== null }).then(() => {
+      void killSpawnedTree(child, platform, { spawnTimeMs, childExited: exitCodeValue !== null, execTag }).then(() => {
         if (!settled) {
           detachChildPipes(child, { destroy: true });
           finalizeAndResolve(124);
@@ -255,7 +356,7 @@ export function spawnCollected(
           detachChildPipes(child, { destroy: false });
           finalizeAndResolve(exitCodeValue);
         } else {
-          void killSpawnedTree(child, platform, { spawnTimeMs, childExited: true }).then(() => {
+          void killSpawnedTree(child, platform, { spawnTimeMs, childExited: true, execTag }).then(() => {
             detachChildPipes(child, { destroy: true });
             finalizeAndResolve(exitCodeValue);
           });
@@ -274,7 +375,7 @@ export function spawnCollected(
       clearTimeout(timer);
       const resolvedCode = exitCodeValue !== null ? exitCodeValue : code;
       if (!keepBackground && !timedOut) {
-        await killSpawnedTree(child, platform, { spawnTimeMs, childExited: true });
+        await killSpawnedTree(child, platform, { spawnTimeMs, childExited: true, execTag });
       }
       finalizeAndResolve(resolvedCode);
     });
