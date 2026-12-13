@@ -837,6 +837,7 @@ export function createSessionController({ config, agentHub, homeDir = os.homedir
     const snap = snapshotStore.getSnapshot();
     return getEngineModelCatalogSync({
       homeDir,
+      env,
       probes: snap.probes,
       acpManager: agentHub.acpManager,
     });
@@ -846,6 +847,7 @@ export function createSessionController({ config, agentHub, homeDir = os.homedir
     const snap = snapshotStore.getSnapshot();
     return await getEngineModelCatalog({
       homeDir,
+      env,
       probes: snap.probes,
       acpManager: agentHub.acpManager,
       force: refresh,

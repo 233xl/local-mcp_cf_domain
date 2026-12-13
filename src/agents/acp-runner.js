@@ -373,11 +373,13 @@ export class AcpTaskManager {
         args: Array.isArray(overrides.acpArgs) ? overrides.acpArgs : [],
         acpCommand: `${overrides.acpCommand} ${(overrides.acpArgs || []).join(" ")}`.trim(),
         protocolVersion: 1,
+        env: overrides.env || null,
       };
     }
     const detected = detectAcpAgent(engine, {
-      env: this.env,
+      env: overrides.env ? { ...(this.env || {}), ...overrides.env } : this.env,
       home: this.homeDir,
+      executableOverride: overrides.executableOverride || "",
     });
     if (!detected.acpSupported || !detected.acpBin) {
       if (this.clientFactory !== createAcpClient) {
@@ -387,6 +389,7 @@ export class AcpTaskManager {
           args: Array.isArray(detected.acpArgs) ? detected.acpArgs : [],
           acpCommand: String(engine || "acp"),
           protocolVersion: 1,
+          env: overrides.env || null,
         };
       }
       throw new Error(`ACP binary for engine '${engine}' is not installed on this machine.`);
@@ -397,6 +400,7 @@ export class AcpTaskManager {
       args: detected.acpArgs,
       acpCommand: detected.acpCommand,
       protocolVersion: detected.protocolVersion || 1,
+      env: detected.env || overrides.env || null,
     };
   }
 
@@ -410,10 +414,19 @@ export class AcpTaskManager {
     policyMode = "default",
     acpCommand = "",
     acpArgs = [],
+    executableOverride = "",
+    env: extraEnv = null,
   } = {}) {
     const cleanSid = String(sessionId || "").trim();
-    const spec = this._resolveCommandSpec(engine, { acpCommand, acpArgs });
-    const exactKey = cleanSid ? buildPoolKey({ engine: spec.engine, cwd, sessionId: cleanSid }) : "";
+    const spec = this._resolveCommandSpec(engine, {
+      acpCommand,
+      acpArgs,
+      executableOverride,
+      env: extraEnv,
+    });
+    const envDataHome = String(extraEnv?.XDG_DATA_HOME || spec.env?.XDG_DATA_HOME || "").trim();
+    const baseExactKey = cleanSid ? buildPoolKey({ engine: spec.engine, cwd, sessionId: cleanSid }) : "";
+    const exactKey = baseExactKey && envDataHome ? `${baseExactKey}::${normalizePathKey(envDataHome)}` : baseExactKey;
 
     if (exactKey && this.clients.has(exactKey)) {
       const existing = this.clients.get(exactKey);
@@ -440,7 +453,10 @@ export class AcpTaskManager {
     }
 
     const def = resolveAcpAgentDefinition(spec.engine);
-    const mergedEnv = def?.env ? { ...def.env, ...(this.env || {}) } : this.env;
+    const mergedEnv =
+      def?.env || spec.env || extraEnv
+        ? { ...(def?.env || {}), ...(this.env || {}), ...(spec.env || {}), ...(extraEnv || {}) }
+        : this.env;
     const client = this.clientFactory({
       command: spec.bin,
       args: spec.args,
@@ -685,6 +701,8 @@ export class AcpTaskManager {
     policyMode = "default",
     acpCommand = "",
     acpArgs = [],
+    executableOverride = "",
+    env = null,
   }) {
     if (!this.hub?.store) {
       throw new Error("AcpTaskManager requires an AgentHub instance.");
@@ -700,6 +718,8 @@ export class AcpTaskManager {
       policyMode,
       acpCommand,
       acpArgs,
+      executableOverride,
+      env,
     });
 
     const acpSessionId = entry.acpSessionId;

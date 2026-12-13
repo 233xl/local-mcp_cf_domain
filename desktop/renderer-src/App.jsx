@@ -1019,7 +1019,16 @@ function LibraryPage({
                 const exeName = row.executable
                   ? String(row.executable).split(/[\\/]/).pop() || row.executable
                   : "—";
-                const compactDir = compactHomePath(row.skillDir) || "—";
+                const hostNames =
+                  Array.isArray(row.embeddedHosts) && row.embeddedHosts.length > 0
+                    ? row.embeddedHosts
+                        .map((h) => (typeof h === "string" ? h : h?.hostLabel || h?.hostId || ""))
+                        .filter(Boolean)
+                    : row.hostLabel
+                    ? [row.hostLabel]
+                    : [];
+                const hostSuffix = hostNames.join(", ");
+                const compactDir = compactHomePath(row.skillDir) || hostSuffix || "—";
                 const countText = libCopy.skillUnit.replace("{n}", String(row.skillCount));
                 const issueStatusText =
                   row.agentIssue === "not_logged_in"
@@ -1083,14 +1092,22 @@ function LibraryPage({
                       className={`truncate font-mono text-[13px] ${
                         row.executable ? "text-foreground" : "text-muted-foreground"
                       }`}
-                      title={row.acpCommand || row.executable || ""}
+                      title={
+                        hostSuffix
+                          ? `${row.acpCommand || row.executable || ""} (${hostSuffix})`
+                          : row.acpCommand || row.executable || ""
+                      }
                     >
                       {exeName}
                     </span>
 
                     <span
                       className="min-w-0 truncate font-mono text-[13px] text-muted-foreground select-text"
-                      title={row.skillDir || row.acpCommand || ""}
+                      title={
+                        hostSuffix && row.skillDir
+                          ? `${row.skillDir} (${hostSuffix})`
+                          : row.skillDir || row.acpCommand || hostSuffix || ""
+                      }
                     >
                       {compactDir}
                     </span>
@@ -1121,7 +1138,12 @@ function LibraryPage({
                           ? "text-muted-foreground"
                           : "text-foreground"
                       }`}
-                      title={resolveAgentAvailabilityHint(row, uiLocale) || row.acpCommand || ""}
+                      title={
+                        resolveAgentAvailabilityHint(row, uiLocale) ||
+                        row.acpCommand ||
+                        hostSuffix ||
+                        ""
+                      }
                     >
                       {row.skillDir ? `${countText} / ${statusText}` : statusText}
                     </span>

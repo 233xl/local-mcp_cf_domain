@@ -30,8 +30,8 @@ export function createOpenCodeRpcRuntime({
   onApprovalRequired = null,
 } = {}) {
   const runFetch = typeof fetchImpl === "function" ? fetchImpl : fetch;
-  let managedServer = null;
-  let serverStartPromise = null;
+  const managedServers = new Map();
+  const serverStartPromises = new Map();
   let sseController = null;
   let sseBaseUrl = "";
   let sseTask = null;
@@ -41,6 +41,33 @@ export function createOpenCodeRpcRuntime({
   const activeRunsByTaskId = new Map();
   const activeRunsBySessionId = new Map();
   const pendingPermissions = new Map();
+
+  function resolveServerEnvKey(envOverride = null) {
+    const rawDataHome = String(envOverride?.XDG_DATA_HOME || env?.XDG_DATA_HOME || "").trim();
+    if (!rawDataHome) return "default";
+    return os.platform() === "win32" ? rawDataHome.toLowerCase() : rawDataHome;
+  }
+
+  function pickAnyActiveServerUrl() {
+    for (const s of managedServers.values()) {
+      if (s && !s.exited && s.baseUrl) return s.baseUrl;
+    }
+    return "";
+  }
+
+  function findServerByUrl(baseUrl) {
+    const clean = String(baseUrl || "").replace(/\/+$/, "");
+    for (const s of managedServers.values()) {
+      if (s && !s.exited && String(s.baseUrl || "").replace(/\/+$/, "") === clean) {
+        return s;
+      }
+    }
+    return null;
+  }
+
+  function findServerPidByUrl(baseUrl) {
+    return findServerByUrl(baseUrl)?.child?.pid || null;
+  }
 
   function setApprovalHandler(fn) {
     approvalHandler = typeof fn === "function" ? fn : null;
@@ -285,15 +312,22 @@ export function createOpenCodeRpcRuntime({
     return true;
   }
 
-  async function ensureServer({ bin, cwd }) {
+  async function ensureServer({ bin, cwd, env: envOverride = null }) {
     if (closing) throw new Error("OpenCode RPC runtime is closed.");
-    if (managedServer && !managedServer.exited && managedServer.baseUrl) {
-      return managedServer.baseUrl;
+    const envKey = resolveServerEnvKey(envOverride);
+    const existingServer = managedServers.get(envKey);
+    if (existingServer && !existingServer.exited && existingServer.baseUrl) {
+      return existingServer.baseUrl;
     }
-    if (serverStartPromise) return await serverStartPromise;
+    const existingPromise = serverStartPromises.get(envKey);
+    if (existingPromise) return await existingPromise;
 
-    serverStartPromise = (async () => {
-      const resolved = resolveCliInvocation(bin, ["serve", "--hostname", "127.0.0.1", "--port", "0"], childEnvironment(env));
+    const effectiveEnv =
+      envOverride && typeof envOverride === "object"
+        ? { ...(env || {}), ...envOverride }
+        : env;
+    const startPromise = (async () => {
+      const resolved = resolveCliInvocation(bin, ["serve", "--hostname", "127.0.0.1", "--port", "0"], childEnvironment(effectiveEnv));
       const spawnFn =
         typeof spawnServer === "function"
           ? spawnServer
@@ -341,20 +375,21 @@ export function createOpenCodeRpcRuntime({
           state.exited = true;
           if (!settled) {
             finish(new Error(`OpenCode serve exited (${code ?? "null"}): ${sanitizeSensitiveText(combined).slice(0, 300)}`));
-          } else if (managedServer === state) {
-            managedServer = null;
+          } else if (managedServers.get(envKey) === state) {
+            managedServers.delete(envKey);
           }
         });
       });
 
       state.baseUrl = baseUrl;
-      managedServer = state;
+      managedServers.set(envKey, state);
       return baseUrl;
     })().finally(() => {
-      serverStartPromise = null;
+      serverStartPromises.delete(envKey);
     });
 
-    return await serverStartPromise;
+    serverStartPromises.set(envKey, startPromise);
+    return await startPromise;
   }
 
   async function dispatchPrompt({
@@ -408,7 +443,8 @@ export function createOpenCodeRpcRuntime({
             transport: "opencode_http",
           })
         : null;
-    diskLogger?.logStart?.({ pid: managedServer?.child?.pid || null });
+    const matchedServer = findServerByUrl(cleanUrl);
+    diskLogger?.logStart?.({ pid: matchedServer?.child?.pid || null });
 
     const run = {
       taskId: taskId || `oc_sse_${Date.now()}`,
@@ -429,11 +465,11 @@ export function createOpenCodeRpcRuntime({
     if (store && taskId) {
       store.updateTask(taskId, {
         sessionId: sid,
-        pid: managedServer?.child?.pid || null,
+        pid: matchedServer?.child?.pid || null,
         status: "working",
         statusMessage: `OpenCode SSE session active (${sid.slice(0, 8)})`,
         transport: "opencode_http",
-        foregroundVisible: !managedServer,
+        foregroundVisible: !matchedServer,
         remoteStopSupported: true,
         ...(diskLogger?.logPath ? { logPath: diskLogger.logPath } : {}),
       });
@@ -473,7 +509,7 @@ export function createOpenCodeRpcRuntime({
       statusMessage: `OpenCode session active (${sid.slice(0, 8)})`,
       remoteStopSupported: true,
       transport: "opencode_http",
-      foregroundVisible: !managedServer,
+      foregroundVisible: !matchedServer,
       delivered: true,
     };
   }
@@ -528,7 +564,7 @@ export function createOpenCodeRpcRuntime({
   async function abortTurn({ taskId = "", sessionId = "" } = {}, reason = "Cancelled by caller") {
     let run = taskId ? activeRunsByTaskId.get(taskId) : null;
     if (!run && sessionId) run = activeRunsBySessionId.get(sessionId) || null;
-    const cleanUrl = run?.baseUrl || sseBaseUrl || managedServer?.baseUrl || "";
+    const cleanUrl = run?.baseUrl || sseBaseUrl || pickAnyActiveServerUrl() || "";
     const sid = run?.sessionId || sessionId || "";
     if (cleanUrl && sid) {
       await runFetch(`${cleanUrl}/session/${encodeURIComponent(sid)}/abort`, { method: "POST" }).catch(() => {});
@@ -553,16 +589,20 @@ export function createOpenCodeRpcRuntime({
       await sseTask.catch(() => {});
       sseTask = null;
     }
-    if (managedServer?.child?.pid && !managedServer.exited) {
-      await killProcessTree(managedServer.child.pid).catch(() => {});
+    for (const srv of Array.from(managedServers.values())) {
+      if (srv?.child?.pid && !srv.exited) {
+        await killProcessTree(srv.child.pid).catch(() => {});
+      }
     }
-    managedServer = null;
+    managedServers.clear();
+    serverStartPromises.clear();
   }
 
   return {
     setApprovalHandler,
-    getManagedUrl() {
-      return managedServer && !managedServer.exited ? managedServer.baseUrl : "";
+    getManagedUrl(envOverride = null) {
+      const state = managedServers.get(resolveServerEnvKey(envOverride));
+      return state && !state.exited ? state.baseUrl : "";
     },
     ensureServer,
     ensureEventStream,

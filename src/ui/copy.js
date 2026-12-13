@@ -4492,10 +4492,11 @@ export function resolveAgentAvailabilityHint(row = {}, copyOrLocale = null) {
     return String(tpl || "").replace("{engine}", engineLabel);
   }
   if (issue === "not_on_path") {
+    const hostSuffix = row?.hostLabel ? ` [${row.hostLabel}]` : "";
     if (executable && hints.notOnPath) {
-      return hints.notOnPath.replace("{engine}", engineLabel).replace("{path}", executable);
+      return `${hints.notOnPath.replace("{engine}", engineLabel).replace("{path}", executable)}${hostSuffix}`;
     }
-    return rawNext || (hints.notOnPath || "").replace("{engine}", engineLabel).replace("{path}", engine);
+    return rawNext || `${(hints.notOnPath || "").replace("{engine}", engineLabel).replace("{path}", engine)}${hostSuffix}`;
   }
   if (issue === "not_running" || activationMode === "needs_desktop_open") {
     return String(hints.notRunning || rawNext).replace(/\{engine\}/g, engineLabel);

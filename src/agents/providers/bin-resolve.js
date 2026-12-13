@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { pushViaCua } from "../cua-push.js";
+import { inferEngineFromBinNames } from "../embedded-runtimes.js";
 import {
   ISSUE_CODES,
   createStructuredError,
@@ -396,6 +397,7 @@ export function createBinResolver({
   env,
   home,
   allowEverything,
+  engine = "",
 }) {
   return () => {
     if (typeof findBinOverride === "function") {
@@ -406,6 +408,8 @@ export function createBinResolver({
     if (!names.length) return { path: "", onPath: true };
     const extra = typeof extraCandidates === "function" ? extraCandidates() : extraCandidates;
     const opts = { env, home };
+    const targetEngine = engine || inferEngineFromBinNames(names);
+    if (targetEngine) opts.engine = targetEngine;
     if (allowEverything !== undefined) opts.allowEverything = allowEverything;
     return resolveExecutableWithOrigin(names, extra, opts);
   };

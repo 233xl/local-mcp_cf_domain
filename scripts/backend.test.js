@@ -18153,6 +18153,457 @@ test("Windows PS 5.1 multi-arg updater relaunch across all 3 scripts, fast-searc
   assert.deepEqual(evStubRes.args, evArgs);
 });
 
+test("Host-embedded agent discovery without global CLI detects MiniMax Design and generic cross-platform hosts cleanly", async (t) => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { resolveExecutableWithOrigin } = await import("../src/agents/availability.js");
+  const { detectAcpAgent } = await import("../src/agents/acp-registry.js");
+  const { findHostBundledExecutables } = await import("../src/agents/embedded-runtimes.js");
+  const { scanOpenCodeSessions, loadOpenCodeSessionDetail, findOpenCodeSessionContext } = await import("../src/ui/sessions/opencode.js");
+  const { discoverAgentProjects } = await import("../src/agents/projects.js");
+  const { getEngineModelCatalogSync } = await import("../src/agents/model-catalog.js");
+  const { collectOpenCodeQuota } = await import("../src/ui/engine-quota.js");
+
+  const dir = await realpath(await temporary(t));
+  const home = path.join(dir, "home");
+  const localAppData = path.join(dir, "LocalAppData");
+  const appData = path.join(dir, "RoamingAppData");
+  const pfDir = path.join(dir, "ProgramFiles");
+  const workspace = path.join(dir, "proj-minimax");
+  await mkdir(home, { recursive: true });
+  await mkdir(path.join(workspace, ".git"), { recursive: true });
+
+  // Windows host app fixture: MiniMax Design + embedded opencode.exe + @hilo ai-runtime SQLite DB
+  const mmBin = path.join(localAppData, "Programs", "MiniMax Design", "current", "resources", "opencode", "opencode.exe");
+  await mkdir(path.dirname(mmBin), { recursive: true });
+  await writeFile(mmBin, "@echo off\r\n", "utf8");
+
+  const hiloRoot = path.join(appData, "@hilo", "desktop");
+  const dataHome = path.join(hiloRoot, "ai-runtime", "data-home");
+  const configHome = path.join(hiloRoot, "ai-runtime", "config-home");
+  const cacheHome = path.join(hiloRoot, "ai-runtime", "cache-home");
+  const stateHome = path.join(hiloRoot, "ai-runtime", "state-home");
+  const runtimeHome = path.join(hiloRoot, "ai-runtime", "home");
+  await mkdir(path.join(dataHome, "opencode"), { recursive: true });
+  await mkdir(path.join(configHome, "opencode"), { recursive: true });
+  await mkdir(cacheHome, { recursive: true });
+  await mkdir(stateHome, { recursive: true });
+  await mkdir(runtimeHome, { recursive: true });
+  await writeFile(path.join(hiloRoot, "hub-config.json"), JSON.stringify({ hasEverLoggedIn: true }), "utf8");
+
+  const dbPath = path.join(dataHome, "opencode", "opencode.db");
+  const db = new DatabaseSync(dbPath);
+  const now = Date.now();
+  try {
+    db.exec(`
+      CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE session (
+        id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, path TEXT, title TEXT,
+        model TEXT, tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER,
+        tokens_cache_read INTEGER, tokens_cache_write INTEGER,
+        time_created INTEGER, time_updated INTEGER, time_archived INTEGER
+      );
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+    `);
+    db.prepare("INSERT INTO project VALUES (?, ?, ?, ?)").run("proj-mm", workspace, now - 5000, now);
+    db.prepare(
+      "INSERT INTO session VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)"
+    ).run(
+      "ses_mm_only_1",
+      "proj-mm",
+      workspace,
+      workspace,
+      "Host Embedded Design Session",
+      JSON.stringify({ id: "glm-5.3-flash", providerID: "minimax-cn" }),
+      1200,
+      300,
+      0,
+      400,
+      0,
+      now - 4000,
+      now
+    );
+    db.prepare("INSERT INTO message VALUES (?, ?, ?, ?, ?)").run(
+      "msg_mm_u1",
+      "ses_mm_only_1",
+      now - 3000,
+      now - 3000,
+      JSON.stringify({ role: "user", time: { created: now - 3000 } })
+    );
+    db.prepare("INSERT INTO part VALUES (?, ?, ?, ?, ?, ?)").run(
+      "part_mm_syn",
+      "msg_mm_u1",
+      "ses_mm_only_1",
+      now - 2990,
+      now - 2990,
+      JSON.stringify({ id: "part_mm_syn", type: "text", synthetic: true, text: "INTERNAL SYSTEM PROMPT" })
+    );
+    db.prepare("INSERT INTO part VALUES (?, ?, ?, ?, ?, ?)").run(
+      "part_mm_u1",
+      "msg_mm_u1",
+      "ses_mm_only_1",
+      now - 2980,
+      now - 2980,
+      JSON.stringify({ id: "part_mm_u1", type: "text", text: "Build poster layout" })
+    );
+    db.prepare("INSERT INTO message VALUES (?, ?, ?, ?, ?)").run(
+      "msg_mm_a1",
+      "ses_mm_only_1",
+      now - 1000,
+      now - 1000,
+      JSON.stringify({
+        role: "assistant",
+        modelID: "glm-5.3-flash",
+        providerID: "minimax-cn",
+        tokens: { total: 1900, input: 1200, output: 300, cache: { read: 400, write: 0 } },
+        time: { created: now - 1000 },
+      })
+    );
+    db.prepare("INSERT INTO part VALUES (?, ?, ?, ?, ?, ?)").run(
+      "part_mm_a1_t",
+      "msg_mm_a1",
+      "ses_mm_only_1",
+      now - 900,
+      now - 900,
+      JSON.stringify({ id: "part_mm_a1_t", type: "text", text: "Poster layout ready." })
+    );
+  } finally {
+    db.close();
+  }
+
+  const hostOnlyEnv = {
+    HOME: home,
+    USERPROFILE: home,
+    LOCALAPPDATA: localAppData,
+    APPDATA: appData,
+    ProgramFiles: pfDir,
+    PATH: "",
+    Path: "",
+    LOCALMCP_DISABLE_EVERYTHING_PROBE: "1",
+  };
+
+  if (os.platform() === "win32") {
+    const resolved = resolveExecutableWithOrigin(["opencode"], [], { env: hostOnlyEnv, home, platform: "win32" });
+    assert.equal(resolved.path, mmBin);
+    assert.equal(resolved.onPath, false);
+    assert.equal(resolved.source, "host_bundled");
+    assert.equal(resolved.hostId, "minimax-design");
+    assert.equal(resolved.hostLabel, "MiniMax Design");
+
+    const acpInfo = detectAcpAgent("opencode", { env: hostOnlyEnv, home, platform: "win32" });
+    assert.equal(acpInfo.acpSupported, true);
+    assert.equal(acpInfo.acpBin, mmBin);
+    assert.equal(acpInfo.bundledInHost, true);
+    assert.equal(acpInfo.hostLabel, "MiniMax Design");
+    assert.equal(acpInfo.env?.XDG_DATA_HOME, dataHome);
+
+    const spawned = [];
+    const adapter = createOpenCodeAdapter({
+      homeDir: home,
+      env: hostOnlyEnv,
+      manageServer: false,
+      spawnCli: (opts) => {
+        spawned.push(opts);
+        return { pid: 9011 };
+      },
+    });
+    const probe = adapter.probe();
+    assert.equal(probe.installed, true);
+    assert.equal(probe.available, true);
+    assert.equal(probe.executable, mmBin);
+    assert.equal(probe.hostId, "minimax-design");
+    assert.equal(probe.hostLabel, "MiniMax Design");
+    assert.equal(probe.issue, "not_on_path");
+    assert.match(probe.nextStep, /MiniMax Design/);
+    assert.match(probe.detail, /MiniMax Design bundled/);
+
+    await adapter.dispatch({ prompt: "hello bundled host", cwd: workspace });
+    assert.equal(spawned.length, 1);
+    assert.equal(spawned[0].bin, mmBin);
+    assert.equal(spawned[0].env?.XDG_DATA_HOME, dataHome);
+    assert.equal(spawned[0].env?.XDG_CONFIG_HOME, configHome);
+    assert.equal(spawned[0].env?.OPENCODE_TEST_HOME, runtimeHome);
+  }
+
+  // Cross-platform generic macOS desktop host bundle discovery (unknown host app)
+  const macAppsDir = path.join(dir, "MacApplications");
+  const macHostClaude = path.join(macAppsDir, "Studio Agent.app", "Contents", "Resources", "bin", "claude");
+  await mkdir(path.dirname(macHostClaude), { recursive: true });
+  await writeFile(macHostClaude, "#!/bin/sh\nexit 0\n", "utf8");
+  const macHits = findHostBundledExecutables(["claude"], {
+    platform: "darwin",
+    home,
+    env: { LOCAL_MCP_HOST_APP_DIRS: macAppsDir },
+  });
+  assert.equal(macHits.length, 1);
+  assert.equal(macHits[0].path, macHostClaude);
+  assert.equal(macHits[0].source, "host_bundled");
+  assert.equal(macHits[0].hostId, "studio-agent");
+  assert.equal(macHits[0].hostLabel, "Studio Agent");
+
+  // Multi-DataDir aggregation even purely via host @hilo runtime
+  const sessions = scanOpenCodeSessions(home, "", { env: hostOnlyEnv });
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].id, "opencode:ses_mm_only_1");
+  assert.equal(sessions[0].hostLabel, "MiniMax Design");
+  assert.equal(sessions[0].usage?.model, "glm-5.3-flash");
+
+  const detail = loadOpenCodeSessionDetail(home, "ses_mm_only_1", sessions[0], { env: hostOnlyEnv });
+  assert.equal(detail.timeline.length, 2);
+  assert.ok(detail.timeline.every((item) => !String(item.text || "").includes("INTERNAL SYSTEM PROMPT")));
+  assert.equal(detail.timeline[0].text, "Build poster layout");
+  assert.equal(detail.timeline[1].text, "Poster layout ready.");
+
+  const sessCtx = findOpenCodeSessionContext(home, "ses_mm_only_1", {
+    env: hostOnlyEnv,
+    platform: os.platform() === "win32" ? "win32" : "linux",
+  });
+  assert.ok(sessCtx);
+  assert.equal(sessCtx.cwd, workspace);
+  assert.equal(sessCtx.env.XDG_DATA_HOME, dataHome);
+
+  if (os.platform() === "win32") {
+    const projects = discoverAgentProjects({ homeDir: home, env: hostOnlyEnv, allowedRoots: [dir] });
+    const projRec = projects.find((p) => path.resolve(p.path).toLowerCase() === path.resolve(workspace).toLowerCase());
+    assert.ok(projRec);
+    assert.ok(projRec.engines.includes("opencode"));
+
+    const catalog = getEngineModelCatalogSync({ homeDir: home, env: hostOnlyEnv });
+    assert.ok(catalog.opencode.models.some((m) => m.id === "minimax-cn/glm-5.3-flash"));
+
+    const quota = await collectOpenCodeQuota({ homeDir: home, env: hostOnlyEnv });
+    assert.equal(quota.officialAuth?.loggedIn, true);
+    assert.equal(quota.localUsage.sessionCount, 1);
+    assert.equal(quota.localUsage.latestModel, "glm-5.3-flash");
+    assert.deepEqual(quota.embeddedHosts, ["MiniMax Design"]);
+  }
+});
+
+test("Dual OpenCode coexistence merges global and host DBs and aligns resume env per session provenance", async (t) => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { scanOpenCodeSessions } = await import("../src/ui/sessions/opencode.js");
+
+  const dir = await realpath(await temporary(t));
+  const home = path.join(dir, "home");
+  const localAppData = path.join(dir, "LocalAppData");
+  const appData = path.join(dir, "RoamingAppData");
+  const pfDir = path.join(dir, "ProgramFiles");
+  const globalBinDir = path.join(dir, "global-bin");
+  const globalProj = path.join(dir, "proj-global");
+  const hostProj = path.join(dir, "proj-host");
+  await mkdir(globalBinDir, { recursive: true });
+  await mkdir(path.join(globalProj, ".git"), { recursive: true });
+  await mkdir(path.join(hostProj, ".git"), { recursive: true });
+
+  const globalBin = path.join(globalBinDir, process.platform === "win32" ? "opencode.cmd" : "opencode");
+  await writeFile(globalBin, process.platform === "win32" ? "@echo off\r\n" : "#!/bin/sh\n", "utf8");
+  if (process.platform !== "win32") await chmod(globalBin, 0o755);
+
+  const globalDataHome = path.join(home, ".local", "share");
+  await mkdir(path.join(globalDataHome, "opencode"), { recursive: true });
+  await mkdir(path.join(home, ".config", "opencode"), { recursive: true });
+  await writeFile(
+    path.join(globalDataHome, "opencode", "auth.json"),
+    JSON.stringify({ anthropic: { type: "api", key: "test-placeholder-token" } }),
+    "utf8"
+  );
+
+  const now = Date.now();
+  const gDb = new DatabaseSync(path.join(globalDataHome, "opencode", "opencode.db"));
+  try {
+    gDb.exec(`
+      CREATE TABLE session (
+        id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, path TEXT, title TEXT,
+        model TEXT, tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER,
+        tokens_cache_read INTEGER, tokens_cache_write INTEGER,
+        time_created INTEGER, time_updated INTEGER, time_archived INTEGER
+      );
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+    `);
+    gDb.prepare("INSERT INTO session VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)").run(
+      "ses_global_dual_1",
+      "p-g",
+      globalProj,
+      globalProj,
+      "Global CLI Session",
+      "claude-sonnet-4",
+      200,
+      100,
+      0,
+      0,
+      0,
+      now - 2000,
+      now - 1000
+    );
+  } finally {
+    gDb.close();
+  }
+
+  // Host app MiniMax Design side-by-side
+  const hostBin =
+    process.platform === "win32"
+      ? path.join(localAppData, "Programs", "MiniMax Design", "current", "resources", "opencode", "opencode.exe")
+      : path.join(home, "Applications", "MiniMax Design.app", "Contents", "Resources", "opencode", "opencode");
+  await mkdir(path.dirname(hostBin), { recursive: true });
+  await writeFile(hostBin, process.platform === "win32" ? "@echo off\r\n" : "#!/bin/sh\n", "utf8");
+  if (process.platform !== "win32") await chmod(hostBin, 0o755);
+
+  const hostUserData =
+    process.platform === "win32"
+      ? path.join(appData, "@hilo", "desktop")
+      : process.platform === "darwin"
+        ? path.join(home, "Library", "Application Support", "@hilo", "desktop")
+        : path.join(home, ".config", "@hilo", "desktop");
+  const hostDataHome = path.join(hostUserData, "ai-runtime", "data-home");
+  const hostConfigHome = path.join(hostUserData, "ai-runtime", "config-home");
+  await mkdir(path.join(hostDataHome, "opencode"), { recursive: true });
+  await mkdir(path.join(hostConfigHome, "opencode"), { recursive: true });
+  const hDb = new DatabaseSync(path.join(hostDataHome, "opencode", "opencode.db"));
+  try {
+    hDb.exec(`
+      CREATE TABLE session (
+        id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, path TEXT, title TEXT,
+        model TEXT, tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER,
+        tokens_cache_read INTEGER, tokens_cache_write INTEGER,
+        time_created INTEGER, time_updated INTEGER, time_archived INTEGER
+      );
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+    `);
+    hDb.prepare("INSERT INTO session VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)").run(
+      "ses_host_dual_1",
+      "p-h",
+      hostProj,
+      hostProj,
+      "Host Embedded Session",
+      JSON.stringify({ id: "glm-5.3-flash", providerID: "minimax" }),
+      500,
+      200,
+      0,
+      0,
+      0,
+      now - 1000,
+      now
+    );
+  } finally {
+    hDb.close();
+  }
+
+  const dualEnv = {
+    HOME: home,
+    USERPROFILE: home,
+    LOCALAPPDATA: localAppData,
+    APPDATA: appData,
+    ProgramFiles: pfDir,
+    PATH: globalBinDir,
+    Path: globalBinDir,
+    LOCALMCP_DISABLE_EVERYTHING_PROBE: "1",
+  };
+
+  const spawned = [];
+  const provider = createOpenCodeAdapter({
+    homeDir: home,
+    env: dualEnv,
+    manageServer: false,
+    spawnCli: (opts) => {
+      spawned.push(opts);
+      return { pid: 9022 + spawned.length };
+    },
+  });
+  const acpCalls = [];
+  const hubBase = path.join(dir, "hub-state");
+  const hub = createAgentHub({
+    baseDir: hubBase,
+    defaultCwd: dir,
+    getAllowedRoots: () => [dir],
+    homeDir: home,
+    env: dualEnv,
+    providers: new Map([["opencode", provider]]),
+    acpClientFactory: (opts) => {
+      acpCalls.push(opts);
+      let sidCount = 0;
+      const client = Object.assign(new EventEmitter(), {
+        closed: false,
+        initialized: false,
+        agentCapabilities: { loadSession: true },
+        async start() {},
+        async initialize() {
+          this.initialized = true;
+          return { protocolVersion: 1, agentCapabilities: { loadSession: true } };
+        },
+        async loadSession({ sessionId }) {
+          return { sessionId };
+        },
+        async newSession() {
+          sidCount += 1;
+          return { sessionId: `acp-dual-${sidCount}` };
+        },
+        async prompt() {
+          return { stopReason: "end_turn" };
+        },
+        async close() {
+          if (this.closed) return;
+          this.closed = true;
+          this.emit("close", { code: 0 });
+        },
+      });
+      return client;
+    },
+  });
+  t.after(async () => {
+    await hub.close?.().catch(() => {});
+  });
+
+  const probe = provider.probe();
+  assert.equal(probe.installed, true);
+  assert.equal(probe.hostId, undefined);
+  assert.ok(Array.isArray(probe.embeddedHosts) && probe.embeddedHosts.some((h) => h.hostLabel === "MiniMax Design"));
+  assert.equal(probe.dataDirs.length, 2);
+
+  const listed = await hub.listAgents({ include_sessions: true, limit: 20 });
+  const hostSess = listed.discoveredSessions.find((s) => s.id === "opencode:ses_host_dual_1");
+  const globalSess = listed.discoveredSessions.find((s) => s.id === "opencode:ses_global_dual_1");
+  assert.ok(hostSess);
+  assert.ok(globalSess);
+  assert.equal(hostSess.hostLabel, "MiniMax Design");
+  assert.equal(globalSess.hostLabel, undefined);
+
+  const directSessions = scanOpenCodeSessions(home, "", { env: dualEnv });
+  assert.equal(directSessions.length, 2);
+
+  // Resume host session via CLI -> must use host binary + @hilo XDG_DATA_HOME & XDG_CONFIG_HOME
+  await hub.dispatchTask({
+    target: "opencode:ses_host_dual_1",
+    prompt: "continue inside host",
+  });
+  assert.equal(spawned.length, 1);
+  assert.equal(spawned[0].bin, hostBin);
+  assert.equal(spawned[0].cwd, hostProj);
+  assert.equal(spawned[0].env?.XDG_DATA_HOME, hostDataHome);
+  assert.equal(spawned[0].env?.XDG_CONFIG_HOME, hostConfigHome);
+
+  // Resume global session via CLI -> must use global binary & MUST NOT leak @hilo XDG_DATA_HOME
+  await hub.dispatchTask({
+    target: "opencode:ses_global_dual_1",
+    prompt: "continue inside global",
+  });
+  assert.equal(spawned.length, 2);
+  assert.equal(spawned[1].bin, globalBin);
+  assert.equal(spawned[1].cwd, globalProj);
+  assert.notEqual(spawned[1].env?.XDG_DATA_HOME, hostDataHome);
+
+  // Resume host session via ACP (profile: "acp") -> must spawn host binary with host XDG env
+  await hub.dispatchTask({
+    target: "opencode:ses_host_dual_1",
+    prompt: "continue host via acp",
+    profile: "acp",
+  });
+  assert.equal(acpCalls.length, 1);
+  assert.equal(acpCalls[0].command, hostBin);
+  assert.equal(acpCalls[0].env?.XDG_DATA_HOME, hostDataHome);
+  assert.equal(acpCalls[0].env?.XDG_CONFIG_HOME, hostConfigHome);
+});
+
+
 
 
 

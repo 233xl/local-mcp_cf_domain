@@ -5337,6 +5337,7 @@ function renderSessionItemMarkup(s, { inProjectGroup = false } = {}) {
   const checked = state.batchMode && state.selectedBatchIds.has(s.id);
   const stClass = `status-${esc(s.status || "ready")}`;
   const queueBadge = s.queuedCount > 0 ? ` · ${UI_COPY.session.queuedBadge} ${s.queuedCount}` : "";
+  const hostBadge = s.hostLabel ? `<span class="worktree-pill" title="${esc(s.hostLabel)}">${esc(s.hostLabel)}</span>` : "";
   const wtBadge = s.worktreeName ? `<span class="worktree-pill" title="${esc(s.cwd || "")}">${esc(s.worktreeName)}</span>` : "";
   const metaLeft = inProjectGroup
     ? s.worktreeName
@@ -5358,6 +5359,7 @@ function renderSessionItemMarkup(s, { inProjectGroup = false } = {}) {
         <span class="session-engine-wrap">
           ${state.batchMode ? `<span class="session-batch-box">${checked ? ICONS.check : ""}</span>` : ""}
           <span class="session-engine">${esc(engineLabel(s.engine))}</span>
+          ${hostBadge}
           ${wtBadge}
         </span>
         <span class="session-item-top-right">
@@ -8661,10 +8663,21 @@ function renderQuotaModalMarkup() {
         const obsTok = u.totalTokensObserved > 0 ? formatTokensCompact(u.totalTokensObserved) : "";
         const cleanLatestModel = u.latestModel && !isPlaceholderModelName(u.latestModel) ? u.latestModel : "";
 
+        const hostTagText =
+          Array.isArray(item.embeddedHosts) && item.embeddedHosts.length > 0
+            ? item.embeddedHosts.map((h) => (typeof h === "string" ? h : h?.hostLabel || "")).filter(Boolean).join(", ")
+            : String(item.hostLabel || "").trim();
+        const hostTag = hostTagText
+          ? `<span class="worktree-pill" title="${esc(hostTagText)}">${esc(hostTagText)}</span>`
+          : "";
+
         return `
           <section class="quota-engine-card">
             <div class="quota-engine-head">
-              <span class="quota-engine-name">${esc(engineLabel(item.engine))}</span>
+              <span style="display:inline-flex;align-items:center;gap:6px;min-width:0;">
+                <span class="quota-engine-name">${esc(engineLabel(item.engine))}</span>
+                ${hostTag}
+              </span>
               <span class="quota-badge${badgeClass}" title="${esc(badgeText)}">${esc(badgeText)}</span>
             </div>
             ${quotaBody}

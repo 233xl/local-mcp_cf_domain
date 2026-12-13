@@ -270,6 +270,10 @@ export function formatEngineViews(probes) {
       foregroundPush: Boolean(p.foregroundPush),
       queueSupported: Boolean(p.queueSupported),
       bundledBin: Boolean(p.bundledBin),
+      ...(p.hostId ? { hostId: p.hostId } : {}),
+      ...(p.hostLabel ? { hostLabel: p.hostLabel } : {}),
+      ...(Array.isArray(p.embeddedHosts) && p.embeddedHosts.length > 0 ? { embeddedHosts: p.embeddedHosts } : {}),
+      ...(Array.isArray(p.dataDirs) && p.dataDirs.length > 0 ? { dataDirs: p.dataDirs } : {}),
       windowDetected: Boolean(p.windowDetected),
       transport: p.transport || "none",
       acpSupported: Boolean(p.acpSupported),
@@ -380,7 +384,7 @@ export function attachReplyCapabilities(items, probeMap, registered) {
 
 export function stripInternalSession(s) {
   if (!s) return s;
-  const { mtimeMs, _dshMeta, _logTerminalDone, rolloutPath, source, sourcePath, sourceMtimeMs, sourceSize, ...rest } = s;
+  const { mtimeMs, _dshMeta, _openCodeMeta, _logTerminalDone, rolloutPath, source, sourcePath, sourceMtimeMs, sourceSize, ...rest } = s;
   return rest;
 }
 
@@ -702,13 +706,13 @@ export function loadFullParsedDetailByEngine(
   engine,
   sid,
   existing,
-  { collabCtx = null, tailOnly = false, tailLimit = 15, allowIncremental = true } = {}
+  { collabCtx = null, tailOnly = false, tailLimit = 15, allowIncremental = true, env = process.env } = {}
 ) {
   if (engine === "codex") return loadCodexSessionDetail(homeDir, sid, existing, { collabCtx, tailOnly, tailLimit, allowIncremental });
   if (engine === "dsh") return loadDshSessionDetail(homeDir, sid, existing, { collabCtx });
   if (engine === "antigravity") return loadAntigravitySessionDetail(homeDir, sid, existing, { collabCtx, tailOnly, tailLimit, allowIncremental });
   if (engine === "claude") return loadClaudeSessionDetail(homeDir, sid, existing, { collabCtx, tailOnly, tailLimit, allowIncremental });
-  if (engine === "opencode") return loadOpenCodeSessionDetail(homeDir, sid, existing, { collabCtx });
+  if (engine === "opencode") return loadOpenCodeSessionDetail(homeDir, sid, existing, { collabCtx, env });
   if (engine === "zcode") return loadZCodeSessionDetail(homeDir, sid, existing, { collabCtx });
   if (engine === "gemini") return loadGeminiSessionDetail(homeDir, sid, existing);
   return existing ? { ...existing } : null;

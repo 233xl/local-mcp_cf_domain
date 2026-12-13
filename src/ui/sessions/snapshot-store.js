@@ -236,7 +236,7 @@ export function createSnapshotStore({
       ["codex", disabledSet.has("codex") ? [] : scanCodexSessions(homeDir, "")],
       ["claude", disabledSet.has("claude") ? [] : scanClaudeSessions(homeDir, "")],
       ["dsh", disabledSet.has("dsh") ? [] : scanDshSessions(homeDir, "")],
-      ["opencode", disabledSet.has("opencode") ? [] : scanOpenCodeSessions(homeDir, "")],
+      ["opencode", disabledSet.has("opencode") ? [] : scanOpenCodeSessions(homeDir, "", { env: agentHub?.env })],
       ["zcode", disabledSet.has("zcode") ? [] : scanZCodeSessions(homeDir, "")],
       ["workbuddy", disabledSet.has("workbuddy") ? [] : scanWorkBuddySessions(homeDir)],
       ["gemini", disabledSet.has("gemini") ? [] : scanGeminiSessions(homeDir)],

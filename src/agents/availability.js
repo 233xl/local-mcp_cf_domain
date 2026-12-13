@@ -1,12 +1,30 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { getAcpInstallHint } from "./acp-registry.js";
+import {
+  discoverOpenCodeLocations,
+  findHostBundledExecutables,
+  inferEngineFromBinNames,
+} from "./embedded-runtimes.js";
 
 const PLATFORM = os.platform();
+const require = createRequire(import.meta.url);
 const authStatusCache = new Map();
 const everythingCache = new Map();
+
+let cachedSqliteModule;
+function getSqliteSync() {
+  if (cachedSqliteModule !== undefined) return cachedSqliteModule;
+  try {
+    cachedSqliteModule = require("node:sqlite");
+  } catch {
+    cachedSqliteModule = null;
+  }
+  return cachedSqliteModule;
+}
 
 export const ISSUE_CODES = Object.freeze({
   NOT_INSTALLED: "not_installed",
@@ -218,7 +236,7 @@ export function findExecutableViaEverything(
 export function resolveExecutableWithOrigin(
   baseNames,
   extraCandidates = [],
-  { env = process.env, home = os.homedir(), platform = PLATFORM, allowEverything = false, execSyncFn } = {}
+  { env = process.env, home = os.homedir(), platform = PLATFORM, allowEverything = false, execSyncFn, engine = "" } = {}
 ) {
   const onPath = findExecutableOnPath(baseNames, { env, platform });
   if (onPath) return { path: onPath, onPath: true, source: "path" };
@@ -236,6 +254,25 @@ export function resolveExecutableWithOrigin(
         if (existsSync(full)) return { path: full, onPath: false, source: "nvm_npm" };
       }
     }
+  }
+
+  const targetEngine = engine || inferEngineFromBinNames(baseNames);
+  const bundledHits = findHostBundledExecutables(baseNames, {
+    engine: targetEngine,
+    platform,
+    home,
+    env,
+  });
+  if (bundledHits.length > 0) {
+    const hit = bundledHits[0];
+    return {
+      path: hit.path,
+      onPath: false,
+      source: hit.source || "host_bundled",
+      ...(hit.hostId ? { hostId: hit.hostId } : {}),
+      ...(hit.hostLabel ? { hostLabel: hit.hostLabel } : {}),
+      ...(hit.appDir ? { appDir: hit.appDir } : {}),
+    };
   }
 
   if (allowEverything && baseNames.length > 0) {
@@ -1097,42 +1134,86 @@ const OPENCODE_ENV_KEYS = [
   "AZURE_OPENAI_API_KEY",
 ];
 
-export function inspectOpenCodeAuth({ home = os.homedir(), env = process.env } = {}) {
+function inspectOpenCodeDbAccount(dbPath) {
+  if (!dbPath || !existsSync(dbPath)) return false;
+  const sqlite = getSqliteSync();
+  if (!sqlite?.DatabaseSync) return false;
+  let db = null;
+  try {
+    db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+    for (const sql of [
+      "SELECT 1 AS ok FROM control_account WHERE active = 1 LIMIT 1",
+      "SELECT 1 AS ok FROM account LIMIT 1",
+      "SELECT 1 AS ok FROM credential LIMIT 1",
+    ]) {
+      try {
+        const row = db.prepare(sql).get();
+        if (row) return true;
+      } catch {}
+    }
+  } catch {
+    return false;
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {}
+    }
+  }
+  return false;
+}
+
+export function inspectOpenCodeAuth({ home = os.homedir(), env = process.env, platform = PLATFORM } = {}) {
   for (const key of OPENCODE_ENV_KEYS) {
     if (hasNonEmptyString(env?.[key])) {
       return { loggedIn: true, reason: "env_api_key" };
     }
   }
 
-  const dataHome = hasNonEmptyString(env?.XDG_DATA_HOME)
-    ? resolveUserPath(env.XDG_DATA_HOME, home)
-    : path.join(home, ".local", "share");
-  const authPath = path.join(dataHome, "opencode", "auth.json");
-  const authData = existsSync(authPath) ? readJsonSafe(authPath) : null;
-  if (authData && typeof authData === "object") {
-    if (Object.values(authData).some((v) => hasCredentialValue(v))) {
-      return { loggedIn: true, reason: "auth_json" };
+  const locations = discoverOpenCodeLocations({ platform, home, env });
+  for (const loc of locations) {
+    if (!loc.authPath || !existsSync(loc.authPath)) continue;
+    const authData = readJsonSafe(loc.authPath);
+    if (authData && typeof authData === "object" && Object.values(authData).some((v) => hasCredentialValue(v))) {
+      return { loggedIn: true, reason: "auth_json", ...(loc.hostId ? { hostId: loc.hostId } : {}) };
     }
   }
 
-  const configHome = hasNonEmptyString(env?.XDG_CONFIG_HOME)
-    ? resolveUserPath(env.XDG_CONFIG_HOME, home)
-    : path.join(home, ".config");
-  const cfgCandidates = [
-    env?.OPENCODE_CONFIG?.trim() ? resolveUserPath(env.OPENCODE_CONFIG, home) : "",
-    path.join(configHome, "opencode", "opencode.json"),
-    path.join(configHome, "opencode", "opencode.jsonc"),
-  ].filter(Boolean);
-  for (const cfgPath of cfgCandidates) {
-    if (!existsSync(cfgPath)) continue;
-    const cfg = readJsonSafe(cfgPath);
+  const cfgCandidates = [];
+  if (env?.OPENCODE_CONFIG?.trim()) {
+    cfgCandidates.push({ path: resolveUserPath(env.OPENCODE_CONFIG, home), hostId: "" });
+  }
+  for (const loc of locations) {
+    for (const p of loc.configPaths || []) {
+      cfgCandidates.push({ path: p, hostId: loc.hostId || "" });
+    }
+  }
+  for (const cfgItem of cfgCandidates) {
+    if (!existsSync(cfgItem.path)) continue;
+    const cfg = readJsonSafe(cfgItem.path);
     if (cfg && typeof cfg === "object" && cfg.provider && typeof cfg.provider === "object") {
       const hasInlineKey = Object.values(cfg.provider).some(
         (p) => p && typeof p === "object" && (hasNonEmptyString(p.options?.apiKey) || hasNonEmptyString(p.apiKey))
       );
       if (hasInlineKey) {
-        return { loggedIn: true, reason: "opencode_config" };
+        return { loggedIn: true, reason: "opencode_config", ...(cfgItem.hostId ? { hostId: cfgItem.hostId } : {}) };
       }
+    }
+  }
+
+  for (const loc of locations) {
+    if (loc.hasDb && inspectOpenCodeDbAccount(loc.dbPath)) {
+      return { loggedIn: true, reason: "opencode_db_account", ...(loc.hostId ? { hostId: loc.hostId } : {}) };
+    }
+  }
+
+  for (const loc of locations) {
+    if (loc.hostLoggedIn) {
+      return {
+        loggedIn: true,
+        reason: loc.hostAuthReason || "host_hub_config",
+        ...(loc.hostId ? { hostId: loc.hostId } : {}),
+      };
     }
   }
 
@@ -1336,7 +1417,13 @@ function buildDesktopOpenHint(engine, extraHint = "") {
     : `${label} 桌面版已安装但未运行，请手动打开 ${label} 桌面版以启用界面调度。`;
 }
 
-function buildNotOnPathHint(engine, bin) {
+function buildNotOnPathHint(engine, bin, hostLabel = "") {
+  if (hostLabel) {
+    return {
+      issue: ISSUE_CODES.NOT_ON_PATH,
+      nextStep: `已定位宿主「${hostLabel}」内置的 ${engine} 可执行文件（${bin}），当前不在系统 PATH 中（LocalMCP 已自动按宿主路径与隔离环境调用）。`,
+    };
+  }
   return {
     issue: ISSUE_CODES.NOT_ON_PATH,
     nextStep: `已定位 ${engine} 可执行文件（${bin}），但不在当前 PATH 中（LocalMCP 已自动按完整路径调用）；如需在终端直接运行，请将 "${path.dirname(bin)}" 加入系统 PATH。`,
@@ -1430,10 +1517,12 @@ export function evaluateEngineAvailability(
         };
       }
       if (!onPath) {
-        return {
-          issue: ISSUE_CODES.NOT_ON_PATH,
-          nextStep: `已找到 Claude Code 可执行文件（${bin}），但不在当前 PATH 中（LocalMCP 已自动按完整路径调用）；如需在终端直接使用，请将目录 "${path.dirname(bin)}" 加入系统 PATH。`,
-        };
+        return probe.hostLabel
+          ? buildNotOnPathHint(probe.engine, bin, probe.hostLabel)
+          : {
+              issue: ISSUE_CODES.NOT_ON_PATH,
+              nextStep: `已找到 Claude Code 可执行文件（${bin}），但不在当前 PATH 中（LocalMCP 已自动按完整路径调用）；如需在终端直接使用，请将目录 "${path.dirname(bin)}" 加入系统 PATH。`,
+            };
       }
       return { issue: null, nextStep: "" };
     }
@@ -1457,7 +1546,7 @@ export function evaluateEngineAvailability(
       };
     }
     if (onPath === false) {
-      return buildNotOnPathHint(probe.engine, bin);
+      return buildNotOnPathHint(probe.engine, bin, probe.hostLabel || "");
     }
     return { issue: null, nextStep: "" };
   }
@@ -1472,7 +1561,7 @@ export function evaluateEngineAvailability(
       };
     }
     if (onPath === false) {
-      return buildNotOnPathHint(probe.engine, bin);
+      return buildNotOnPathHint(probe.engine, bin, probe.hostLabel || "");
     }
     return { issue: null, nextStep: "" };
   }
@@ -1487,13 +1576,13 @@ export function evaluateEngineAvailability(
       };
     }
     if (onPath === false) {
-      return buildNotOnPathHint(probe.engine, bin);
+      return buildNotOnPathHint(probe.engine, bin, probe.hostLabel || "");
     }
     return { issue: null, nextStep: "" };
   }
 
   if (engine === "opencode" && bin && probe?.transport === "opencode_cli") {
-    const auth = opencodeAuth || inspectOpenCodeAuth({ home, env });
+    const auth = opencodeAuth || inspectOpenCodeAuth({ home, env, platform });
     if (!auth.loggedIn) {
       const loginCmd = onPath ? "opencode auth login" : `"${bin}" auth login`;
       return {
@@ -1502,7 +1591,7 @@ export function evaluateEngineAvailability(
       };
     }
     if (onPath === false) {
-      return buildNotOnPathHint(probe.engine, bin);
+      return buildNotOnPathHint(probe.engine, bin, probe.hostLabel || "");
     }
     return { issue: null, nextStep: "" };
   }
@@ -1517,7 +1606,7 @@ export function evaluateEngineAvailability(
       };
     }
     if (onPath === false) {
-      return buildNotOnPathHint(probe.engine, bin);
+      return buildNotOnPathHint(probe.engine, bin, probe.hostLabel || "");
     }
     return { issue: null, nextStep: "" };
   }
@@ -1531,14 +1620,14 @@ export function evaluateEngineAvailability(
       };
     }
     if (onPath === false) {
-      return buildNotOnPathHint(probe.engine, bin);
+      return buildNotOnPathHint(probe.engine, bin, probe.hostLabel || "");
     }
     return { issue: null, nextStep: "" };
   }
 
   if (probe.available) {
     if (probe.executable && onPath === false && !LIVE_NON_CLI_TRANSPORTS.has(probe.transport)) {
-      return buildNotOnPathHint(probe.engine, probe.executable);
+      return buildNotOnPathHint(probe.engine, probe.executable, probe.hostLabel || "");
     }
     return { issue: null, nextStep: "" };
   }

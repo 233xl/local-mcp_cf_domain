@@ -1,13 +1,27 @@
 import { execFile } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
+import { discoverOpenCodeLocations, resolveUserPath } from "./embedded-runtimes.js";
 import { isPidAlive } from "./process-utils.js";
 import { findExecutable } from "./providers/bin-resolve.js";
 
 const execFileAsync = promisify(execFile);
+const require = createRequire(import.meta.url);
+
+let cachedSqliteModule;
+function getSqliteSync() {
+  if (cachedSqliteModule !== undefined) return cachedSqliteModule;
+  try {
+    cachedSqliteModule = require("node:sqlite");
+  } catch {
+    cachedSqliteModule = null;
+  }
+  return cachedSqliteModule;
+}
 
 const KNOWN_EFFORTS = new Set(["none", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
 const AGY_VALID_EFFORTS = new Set(["none", "low", "medium", "high", "xhigh", "max"]);
@@ -570,22 +584,129 @@ function discoverDshCatalog(homeDir) {
   };
 }
 
-function discoverOpenCodeCatalog(homeDir) {
-  const cfg = readJsonSafe(path.join(homeDir, ".config", "opencode", "opencode.json")) || {};
-  const defaultModel = String(cfg.model || "").trim();
+function addOpenCodeDbRecentModels(dbPath, models, seen, setDefaultModel) {
+  if (!dbPath || !existsSync(dbPath)) return;
+  const sqlite = getSqliteSync();
+  if (!sqlite?.DatabaseSync) return;
+  let db = null;
+  try {
+    db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const sRows = db
+        .prepare(
+          `SELECT model
+           FROM session
+           WHERE model IS NOT NULL AND model != '' AND (time_archived IS NULL OR time_archived = 0)
+           ORDER BY COALESCE(time_updated, time_created, 0) DESC
+           LIMIT 30`
+        )
+        .all();
+      for (const r of sRows) {
+        const raw = String(r.model || "").trim();
+        if (!raw) continue;
+        let fullId = raw;
+        if (raw.startsWith("{")) {
+          try {
+            const obj = JSON.parse(raw);
+            const id = String(obj?.id || obj?.modelID || "").trim();
+            const pid = String(obj?.providerID || "").trim();
+            fullId = id ? (pid && !id.includes("/") ? `${pid}/${id}` : id) : "";
+          } catch {
+            fullId = "";
+          }
+        }
+        if (fullId) {
+          setDefaultModel(fullId);
+          addUniqueModel(models, seen, { id: fullId, label: fullId });
+        }
+      }
+    } catch {}
+    try {
+      const mRows = db
+        .prepare("SELECT data FROM message ORDER BY COALESCE(time_created, 0) DESC LIMIT 40")
+        .all();
+      for (const r of mRows) {
+        let d = null;
+        try {
+          d = JSON.parse(r.data || "{}");
+        } catch {}
+        if (!d || typeof d !== "object") continue;
+        const pid = String(d.providerID || d.model?.providerID || "").trim();
+        const mid = String(d.modelID || d.model?.modelID || d.model?.id || "").trim();
+        if (!mid) continue;
+        const fullId = pid && !mid.includes("/") ? `${pid}/${mid}` : mid;
+        setDefaultModel(fullId);
+        addUniqueModel(models, seen, { id: fullId, label: fullId });
+      }
+    } catch {}
+  } catch {
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {}
+    }
+  }
+}
+
+function discoverOpenCodeCatalog(homeDir, env = process.env) {
   const models = [];
   const seen = new Set();
-  if (defaultModel) addUniqueModel(models, seen, { id: defaultModel, label: defaultModel });
-  if (cfg.small_model) addUniqueModel(models, seen, { id: String(cfg.small_model).trim(), label: String(cfg.small_model).trim() });
-  if (cfg.provider && typeof cfg.provider === "object") {
-    for (const [provId, prov] of Object.entries(cfg.provider)) {
-      const provModels = prov?.models && typeof prov.models === "object" ? Object.entries(prov.models) : [];
-      for (const [mid, mObj] of provModels) {
-        const fullId = mid.includes("/") ? mid : `${provId}/${mid}`;
-        addUniqueModel(models, seen, { id: fullId, label: mObj?.name || fullId });
+  let defaultModel = "";
+  const setDefaultModel = (cand) => {
+    if (!defaultModel && cand) defaultModel = cand;
+  };
+
+  const cfgPaths = [];
+  const seenCfg = new Set();
+  const pushCfgPath = (p) => {
+    if (!p) return;
+    const norm = os.platform() === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p);
+    if (!seenCfg.has(norm)) {
+      seenCfg.add(norm);
+      cfgPaths.push(p);
+    }
+  };
+  if (env?.OPENCODE_CONFIG?.trim()) {
+    pushCfgPath(resolveUserPath(env.OPENCODE_CONFIG, homeDir));
+  }
+  const locations = discoverOpenCodeLocations({ home: homeDir, env });
+  for (const loc of locations) {
+    for (const p of loc.configPaths || []) pushCfgPath(p);
+    if (loc.opencodeConfigDir) {
+      pushCfgPath(path.join(loc.opencodeConfigDir, "opencode.json"));
+    }
+  }
+
+  for (const cfgPath of cfgPaths) {
+    const cfg = readJsonSafe(cfgPath);
+    if (!cfg || typeof cfg !== "object") continue;
+    const dm = String(cfg.model || "").trim();
+    if (dm) {
+      setDefaultModel(dm);
+      addUniqueModel(models, seen, { id: dm, label: dm });
+    }
+    if (cfg.small_model) {
+      const sm = String(cfg.small_model).trim();
+      addUniqueModel(models, seen, { id: sm, label: sm });
+    }
+    if (cfg.provider && typeof cfg.provider === "object") {
+      for (const [provId, prov] of Object.entries(cfg.provider)) {
+        const provModels = prov?.models && typeof prov.models === "object" ? Object.entries(prov.models) : [];
+        for (const [mid, mObj] of provModels) {
+          const fullId = mid.includes("/") ? mid : `${provId}/${mid}`;
+          addUniqueModel(models, seen, { id: fullId, label: mObj?.name || fullId });
+        }
       }
     }
   }
+
+  for (const loc of locations) {
+    if (loc.hasDb && loc.dbPath) {
+      addOpenCodeDbRecentModels(loc.dbPath, models, seen, setDefaultModel);
+    }
+  }
+
   return {
     engine: "opencode",
     defaultModel,
@@ -818,7 +939,7 @@ function resolveLocalAgyBin(homeDir, agyProbe) {
   return "";
 }
 
-export function getEngineModelCatalogSync({ homeDir = os.homedir(), probes = [], acpManager = null, agyBin: agyBinOverride = "" } = {}) {
+export function getEngineModelCatalogSync({ homeDir = os.homedir(), env = process.env, probes = [], acpManager = null, agyBin: agyBinOverride = "" } = {}) {
   const probeMap = new Map((Array.isArray(probes) ? probes : []).map((p) => [p.engine, p]));
   const agyProbe = probeMap.get("antigravity");
   const agyBin = agyBinOverride || resolveLocalAgyBin(homeDir, agyProbe);
@@ -830,7 +951,7 @@ export function getEngineModelCatalogSync({ homeDir = os.homedir(), probes = [],
     claude: discoverClaudeCatalog(homeDir, probeMap.get("claude")),
     antigravity: discoverAntigravityCatalog(homeDir, agyProbe, cachedAgyModels, cachedHubConfigs),
     dsh: discoverDshCatalog(homeDir),
-    opencode: discoverOpenCodeCatalog(homeDir),
+    opencode: discoverOpenCodeCatalog(homeDir, env),
     pi: discoverPiCatalog(homeDir),
     zcode: discoverZCodeCatalog(homeDir),
     gemini: discoverGeminiCatalog(homeDir, probeMap.get("gemini")),
@@ -857,6 +978,7 @@ export function getEngineModelCatalogSync({ homeDir = os.homedir(), probes = [],
 
 export async function getEngineModelCatalog({
   homeDir = os.homedir(),
+  env = process.env,
   probes = [],
   acpManager = null,
   force = false,
@@ -876,5 +998,5 @@ export async function getEngineModelCatalog({
   }
   await Promise.all(tasks);
 
-  return getEngineModelCatalogSync({ homeDir, probes, acpManager, agyBin });
+  return getEngineModelCatalogSync({ homeDir, env, probes, acpManager, agyBin });
 }

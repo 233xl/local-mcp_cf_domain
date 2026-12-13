@@ -282,6 +282,7 @@ export function createDetailLoader({
       tailOnly: canTailFastPath,
       tailLimit: limit,
       allowIncremental: !forceFullParse,
+      env: agentHub?.env,
     });
     const merged = detailed && existing
       ? {

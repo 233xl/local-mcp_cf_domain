@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { ACP_PROTOCOL_VERSION, createAcpClient } from "./acp-client.js";
 import { findNvmAndNpmGlobalDirs, resolveExecutableWithOrigin } from "./availability.js";
+import { buildOpenCodeLocationEnv, discoverOpenCodeLocations } from "./embedded-runtimes.js";
 
 const PLATFORM = os.platform();
 
@@ -706,6 +707,8 @@ export function detectAcpAgent(
   let resolvedBin = "";
   let onPath = false;
   let source = "none";
+  let hostId = "";
+  let hostLabel = "";
 
   const override = String(executableOverride || "").trim();
   if (override && existsSync(override)) {
@@ -725,11 +728,14 @@ export function detectAcpAgent(
       home,
       platform,
       allowEverything,
+      engine: def.engine,
     });
     if (hit.path) {
       resolvedBin = hit.path;
       onPath = Boolean(hit.onPath);
       source = hit.source || "path";
+      hostId = hit.hostId || "";
+      hostLabel = hit.hostLabel || "";
     }
   }
 
@@ -742,8 +748,22 @@ export function detectAcpAgent(
     }
   }
 
+  let extraHostEnv = null;
+  if (def.engine === "opencode" && source === "host_bundled" && hostId) {
+    const locs = discoverOpenCodeLocations({ platform, home, env });
+    const hostLoc = locs.find((l) => l.hostId === hostId) || locs.find((l) => l.kind === "host_bundled");
+    if (hostLoc) {
+      const built = buildOpenCodeLocationEnv(hostLoc, env);
+      if (Object.keys(built).length > 0) extraHostEnv = built;
+    }
+  }
+
   const acpSupported = Boolean(resolvedBin);
   const acpArgs = Array.isArray(def.acpArgs) ? [...def.acpArgs] : [];
+  const mergedEnv =
+    def.env || extraHostEnv
+      ? { ...(def.env || {}), ...(extraHostEnv || {}) }
+      : null;
   return {
     engine: def.engine,
     registryId: def.registryId,
@@ -755,7 +775,10 @@ export function detectAcpAgent(
     protocolVersion: acpSupported ? def.protocolVersion || ACP_PROTOCOL_VERSION : null,
     onPath,
     source,
-    ...(def.env ? { env: { ...def.env } } : {}),
+    ...(hostId ? { hostId } : {}),
+    ...(hostLabel ? { hostLabel } : {}),
+    ...(source === "host_bundled" ? { bundledInHost: true } : {}),
+    ...(mergedEnv ? { env: mergedEnv } : {}),
     ...(def.params ? { params: { ...def.params } } : {}),
     ...(def.installLink ? { installLink: def.installLink } : {}),
   };

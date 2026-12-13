@@ -276,6 +276,7 @@ export class AgentHub {
     audit,
     providers,
     homeDir,
+    env = process.env,
     config = null,
     acpClientFactory,
     quotaService = null,
@@ -287,11 +288,12 @@ export class AgentHub {
     this.getAllowedRoots =
       typeof getAllowedRoots === "function" ? getAllowedRoots : () => (this.defaultCwd ? [this.defaultCwd] : []);
     this.homeDir = homeDir || os.homedir();
+    this.env = env || process.env;
     this.config = config;
     this.acpManager = new AcpTaskManager({
       hub: this,
       config,
-      env: process.env,
+      env: this.env,
       homeDir: this.homeDir,
       ...(acpClientFactory ? { clientFactory: acpClientFactory } : {}),
     });
@@ -312,7 +314,7 @@ export class AgentHub {
     this.providers =
       providers ||
       createDefaultProviders({
-        env: process.env,
+        env: this.env,
         homeDir: this.homeDir,
         acpManager: this.acpManager,
         onApprovalRequired: handleProviderApproval,
@@ -1193,6 +1195,10 @@ export class AgentHub {
         });
 
         try {
+          const queuedSessCtx =
+            spec.sessionId && typeof provider?.resolveSessionContext === "function"
+              ? provider.resolveSessionContext(spec.sessionId)
+              : null;
           if (spec.useAcp) {
             task =
               (await this.acpManager.startTask({
@@ -1205,6 +1211,8 @@ export class AgentHub {
                 model: spec.model || "",
                 effort: spec.effort || "",
                 policyMode: spec.profile && spec.profile !== "acp" ? spec.profile : "default",
+                ...(queuedSessCtx?.bin ? { executableOverride: queuedSessCtx.bin } : {}),
+                ...(queuedSessCtx?.env ? { env: queuedSessCtx.env } : {}),
               })) || task;
           } else {
             const pushRes = await this.pushTask(provider, task, {
@@ -1219,6 +1227,8 @@ export class AgentHub {
               effort: spec.effort || "",
               asUser: spec.asUser !== false,
               headless: Boolean(spec.headless),
+              ...(queuedSessCtx?.bin ? { bin: queuedSessCtx.bin } : {}),
+              ...(queuedSessCtx?.env ? { env: queuedSessCtx.env } : {}),
               taskId: task.taskId,
               store: this.store,
             });
@@ -1283,7 +1293,7 @@ export class AgentHub {
               issue: raw.issue ?? null,
               nextStep: raw.nextStep ?? "",
             }),
-            { home: this.homeDir }
+            { home: this.homeDir, env: this.env }
           )
         );
       } else if (raw) {
@@ -1299,15 +1309,16 @@ export class AgentHub {
           typeof raw.onPath === "boolean"
             ? raw.onPath
             : raw.executable
-            ? Boolean(findExecutableOnPath(binName))
+            ? Boolean(findExecutableOnPath(binName, { env: this.env }))
             : true;
         const availability = evaluateEngineAvailability(raw, {
           onPath,
           cliEntry: raw.executable || "",
           home: this.homeDir,
+          env: this.env,
           skipLiveAuthCommand: true,
         });
-        out.push(enrichProbeWithAcp(applyAvailabilityToProbe(raw, availability), { home: this.homeDir }));
+        out.push(enrichProbeWithAcp(applyAvailabilityToProbe(raw, availability), { home: this.homeDir, env: this.env }));
       }
     }
     this._probeCache = { at: now, value: out };
@@ -1391,6 +1402,8 @@ export class AgentHub {
           engine: s.engine,
           ...(s.title ? { title: s.title } : {}),
           ...(s.cwd ? { cwd: s.cwd } : {}),
+          ...(s.hostId ? { hostId: s.hostId } : {}),
+          ...(s.hostLabel ? { hostLabel: s.hostLabel } : {}),
           status: mapUiStatus(s.status),
           ...meta,
           ...inboxEngineOverride,
@@ -1442,7 +1455,7 @@ export class AgentHub {
             });
           }
         } else if (provider) {
-          collected.push(...scanner(this.homeDir).map(mapScannedSession));
+          collected.push(...scanner(this.homeDir, "", { env: this.env }).map(mapScannedSession));
         }
       }
 
@@ -1550,6 +1563,7 @@ export class AgentHub {
 
       const projects = discoverAgentProjects({
         homeDir: this.homeDir,
+        env: this.env,
         allowedRoots: this.getAllowedRoots(),
         sessions: discoveredSessions,
         registryDir: this.store.baseDir,
@@ -1587,6 +1601,7 @@ export class AgentHub {
 
     const projects = discoverAgentProjects({
       homeDir: this.homeDir,
+      env: this.env,
       allowedRoots: this.getAllowedRoots(),
       sessions: discoveredSessions,
       registryDir: this.store.baseDir,
@@ -2236,7 +2251,7 @@ export class AgentHub {
         await provider.refreshProbe().catch(() => {});
       }
       const latestProbe = provider?.probe();
-      const acpInfo = detectAcpAgent(sessionSpec.engine, { home: this.homeDir });
+      const acpInfo = detectAcpAgent(sessionSpec.engine, { home: this.homeDir, env: this.env });
       const acpCapable = Boolean(
         acpInfo.acpSupported ||
           this.acpManager.hasSession(sessionSpec.sessionId) ||
@@ -2272,10 +2287,17 @@ export class AgentHub {
         );
       }
       chosenEngine = sessionSpec.engine;
+      const sessCtx =
+        typeof provider?.resolveSessionContext === "function"
+          ? provider.resolveSessionContext(sessionSpec.sessionId)
+          : null;
       const effectiveSessionCwd =
-        (!strictProjectWindow && typeof provider?.resolveSessionCwd === "function"
-          ? provider.resolveSessionCwd(sessionSpec.sessionId)
-          : "") || resolvedCwd;
+        (!strictProjectWindow &&
+          (sessCtx?.cwd ||
+            (typeof provider?.resolveSessionCwd === "function"
+              ? provider.resolveSessionCwd(sessionSpec.sessionId)
+              : ""))) ||
+        resolvedCwd;
       this._recordSessionIndex({
         engine: chosenEngine,
         sessionId: sessionSpec.sessionId,
@@ -2324,6 +2346,8 @@ export class AgentHub {
               model,
               effort,
               policyMode: profile && profile !== "acp" ? profile : "default",
+              ...(sessCtx?.bin ? { executableOverride: sessCtx.bin } : {}),
+              ...(sessCtx?.env ? { env: sessCtx.env } : {}),
             })) || task;
           transport = "acp";
           foregroundVisible = false;
@@ -2339,6 +2363,8 @@ export class AgentHub {
             profile,
             asUser: as_user !== false,
             headless: Boolean(headless),
+            ...(sessCtx?.bin ? { bin: sessCtx.bin } : {}),
+            ...(sessCtx?.env ? { env: sessCtx.env } : {}),
             taskId: task.taskId,
             store: this.store,
           });
@@ -2403,7 +2429,7 @@ export class AgentHub {
         await provider.refreshProbe().catch(() => {});
       }
       const latestProbe = provider.probe();
-      const acpInfo = detectAcpAgent(resolvedEngine, { home: this.homeDir });
+      const acpInfo = detectAcpAgent(resolvedEngine, { home: this.homeDir, env: this.env });
       const acpCapable = Boolean(acpInfo.acpSupported || this.acpManager.hasCustomClientFactory);
       const useAcpNew = Boolean(
         !provider?.usesCustomSpawnCli &&
@@ -2994,6 +3020,10 @@ export class AgentHub {
         await provider.refreshProbe().catch(() => {});
       }
       const probe = provider.probe();
+      const pushSessCtx =
+        pushTargetId && typeof provider?.resolveSessionContext === "function"
+          ? provider.resolveSessionContext(pushTargetId)
+          : null;
       if (pushTargetId && (probe.transport === "acp" || this.acpManager.hasSession(pushTargetId))) {
         const acpTask = this.store.createTask({
           engine: pushEngine,
@@ -3004,7 +3034,7 @@ export class AgentHub {
           sessionId: pushTargetId,
           title: title || "ACP notification",
           prompt: message,
-          cwd: resolvedCwd || reg?.workspace || this.defaultCwd,
+          cwd: resolvedCwd || reg?.workspace || pushSessCtx?.cwd || this.defaultCwd,
           ttlMs: DEFAULT_TASK_TTL_MS,
           remoteStopSupported: true,
         });
@@ -3014,6 +3044,8 @@ export class AgentHub {
           prompt: message,
           cwd: acpTask.cwd,
           sessionId: pushTargetId,
+          ...(pushSessCtx?.bin ? { executableOverride: pushSessCtx.bin } : {}),
+          ...(pushSessCtx?.env ? { env: pushSessCtx.env } : {}),
         });
         delivery = "push";
         transport = "acp";
@@ -3022,6 +3054,7 @@ export class AgentHub {
         const effectivePushCwd =
           resolvedCwd ||
           reg?.workspace ||
+          pushSessCtx?.cwd ||
           (pushTargetId && typeof provider?.resolveSessionCwd === "function"
             ? provider.resolveSessionCwd(pushTargetId)
             : "") ||
@@ -3054,6 +3087,8 @@ export class AgentHub {
             strictProjectWindow: Boolean(resolvedCwd || reg?.workspace),
             asUser: as_user !== false,
             fromAgent: resolvedFromAgent || "",
+            ...(pushSessCtx?.bin ? { bin: pushSessCtx.bin } : {}),
+            ...(pushSessCtx?.env ? { env: pushSessCtx.env } : {}),
             taskId: shouldResumeTask ? task_id : undefined,
             store: shouldResumeTask ? this.store : undefined,
           });

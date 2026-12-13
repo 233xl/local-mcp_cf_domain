@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { sanitizeSensitiveText } from "../agents/store.js";
+import { discoverOpenCodeLocations } from "../agents/embedded-runtimes.js";
 import { findActiveAntigravityHub, resolveAntigravityDaemonDir } from "../agents/providers/antigravity-transcript.js";
 import { isPlaceholderModelName } from "./copy.js";
 import { listAllCodexRolloutFiles } from "./session-index.js";
@@ -849,8 +850,26 @@ function readZCodeLocalDbStats(baseDir) {
   return out;
 }
 
-function readOpenCodeLocalDbStats(dataHome) {
-  const dbPath = path.join(dataHome, "opencode", "opencode.db");
+function parseOpenCodeDbModelValue(rawModel) {
+  if (!rawModel) return "";
+  const raw = String(rawModel).trim();
+  if (!raw) return "";
+  let modelName = raw;
+  if (raw.startsWith("{")) {
+    try {
+      const obj = JSON.parse(raw);
+      modelName = String(obj?.modelID || obj?.id || "").trim();
+    } catch {
+      modelName = "";
+    }
+  }
+  return modelName && !isPlaceholderModelName(modelName) ? modelName : "";
+}
+
+function readOpenCodeLocalDbStats(dataHomeOrDbPath) {
+  const dbPath = String(dataHomeOrDbPath || "").toLowerCase().endsWith(".db")
+    ? dataHomeOrDbPath
+    : path.join(dataHomeOrDbPath, "opencode", "opencode.db");
   const out = {
     accountLoggedIn: false,
     accountHost: "",
@@ -861,7 +880,7 @@ function readOpenCodeLocalDbStats(dataHome) {
     latestUpdatedAt: "",
     byProvider: new Map(),
   };
-  if (!existsSync(dbPath)) return out;
+  if (!dbPath || !existsSync(dbPath)) return out;
   const sqlite = getSqliteSync();
   if (!sqlite?.DatabaseSync) return out;
   let db = null;
@@ -889,13 +908,14 @@ function readOpenCodeLocalDbStats(dataHome) {
         .prepare(
           `SELECT model, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write, time_updated
            FROM session
-           WHERE time_archived IS NULL
+           WHERE time_archived IS NULL OR time_archived = 0
            ORDER BY time_updated DESC`
         )
         .all();
       out.sessionCount = sRows.length;
       for (const r of sRows) {
-        if (!out.latestModel && r.model) out.latestModel = String(r.model);
+        const parsedModel = parseOpenCodeDbModelValue(r.model);
+        if (!out.latestModel && parsedModel) out.latestModel = parsedModel;
         const inp = Number(r.tokens_input || 0) + Number(r.tokens_cache_read || 0);
         if (!out.latestContextTokens && inp > 0) out.latestContextTokens = inp;
         const tot =
@@ -920,7 +940,11 @@ function readOpenCodeLocalDbStats(dataHome) {
         } catch {}
         if (!d || typeof d !== "object") continue;
         const pid = String(d.providerID || d.provider?.id || "").trim();
-        const mid = String(d.modelID || d.model?.modelID || "").trim();
+        const midRaw = String(d.modelID || d.model?.modelID || d.model?.id || "").trim();
+        const mid = midRaw && !isPlaceholderModelName(midRaw) ? midRaw : "";
+        if (!out.latestModel && mid) out.latestModel = mid;
+        const msgInp = Number(d.tokens?.input || 0) + Number(d.tokens?.cache?.read || 0);
+        if (!out.latestContextTokens && msgInp > 0) out.latestContextTokens = msgInp;
         if (pid) {
           let acc = out.byProvider.get(pid);
           if (!acc) {
@@ -950,6 +974,57 @@ function readOpenCodeLocalDbStats(dataHome) {
     }
   }
   return out;
+}
+
+function readOpenCodeLocalDbStatsFromLocations(locations = []) {
+  const combined = {
+    accountLoggedIn: false,
+    accountHost: "",
+    sessionCount: 0,
+    latestModel: "",
+    latestContextTokens: 0,
+    totalTokensObserved: 0,
+    latestUpdatedAt: "",
+    byProvider: new Map(),
+  };
+  let bestUpdatedMs = 0;
+
+  for (const loc of locations) {
+    const target = loc?.dbPath || loc?.dataHome;
+    if (!target) continue;
+    const part = readOpenCodeLocalDbStats(target);
+    if (part.accountLoggedIn && !combined.accountLoggedIn) {
+      combined.accountLoggedIn = true;
+      combined.accountHost = part.accountHost;
+    }
+    combined.sessionCount += part.sessionCount;
+    combined.totalTokensObserved += part.totalTokensObserved;
+
+    const updatedMs = part.latestUpdatedAt ? Date.parse(part.latestUpdatedAt) || 0 : 0;
+    if (updatedMs > bestUpdatedMs) {
+      bestUpdatedMs = updatedMs;
+      combined.latestUpdatedAt = part.latestUpdatedAt;
+      if (part.latestModel) combined.latestModel = part.latestModel;
+      if (part.latestContextTokens > 0) combined.latestContextTokens = part.latestContextTokens;
+    } else {
+      if (!combined.latestModel && part.latestModel) combined.latestModel = part.latestModel;
+      if (!combined.latestContextTokens && part.latestContextTokens > 0) {
+        combined.latestContextTokens = part.latestContextTokens;
+      }
+    }
+
+    for (const [pid, acc] of part.byProvider.entries()) {
+      const existing = combined.byProvider.get(pid);
+      if (!existing) {
+        combined.byProvider.set(pid, { ...acc });
+      } else {
+        existing.calls += acc.calls;
+        existing.totalTokens += acc.totalTokens;
+        if (!existing.latestModel && acc.latestModel) existing.latestModel = acc.latestModel;
+      }
+    }
+  }
+  return combined;
 }
 
 function summarizeModelsList(models, cap = 6) {
@@ -1440,36 +1515,38 @@ export async function collectOpenCodeQuota({
   timeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
   ccSwitchProviders = [],
 } = {}) {
-  const dataHome = hasNonEmptyString(env?.XDG_DATA_HOME)
-    ? resolveUserPath(env.XDG_DATA_HOME, homeDir)
-    : path.join(homeDir, ".local", "share");
-  const configHome = hasNonEmptyString(env?.XDG_CONFIG_HOME)
-    ? resolveUserPath(env.XDG_CONFIG_HOME, homeDir)
-    : path.join(homeDir, ".config");
+  const locations = discoverOpenCodeLocations({ home: homeDir, env });
+  const dbStats = readOpenCodeLocalDbStatsFromLocations(locations);
 
-  const authPath = path.join(dataHome, "opencode", "auth.json");
-  const authData = readJsonSafe(authPath);
-
-  const cfgCandidates = [
-    hasNonEmptyString(env?.OPENCODE_CONFIG) ? resolveUserPath(env.OPENCODE_CONFIG, homeDir) : "",
-    path.join(configHome, "opencode", "opencode.json"),
-    path.join(configHome, "opencode", "opencode.jsonc"),
-  ].filter(Boolean);
-
-  let opencodeCfg = null;
-  for (const cp of cfgCandidates) {
-    if (!existsSync(cp)) continue;
-    const parsed = readJsonSafe(cp, { jsonc: cp.toLowerCase().endsWith(".jsonc") });
-    if (parsed && typeof parsed === "object") {
-      opencodeCfg = parsed;
-      break;
+  const authPayloads = [];
+  for (const loc of locations) {
+    if (!loc.authPath) continue;
+    const authData = readJsonSafe(loc.authPath);
+    if (authData && typeof authData === "object") {
+      authPayloads.push(authData);
     }
   }
 
-  const dbStats = readOpenCodeLocalDbStats(dataHome);
+  const cfgList = [];
+  const seenCfg = new Set();
+  const pushCfgPath = (cp) => {
+    if (!cp || !existsSync(cp)) return;
+    const norm = os.platform() === "win32" ? path.resolve(cp).toLowerCase() : path.resolve(cp);
+    if (seenCfg.has(norm)) return;
+    seenCfg.add(norm);
+    const parsed = readJsonSafe(cp, { jsonc: cp.toLowerCase().endsWith(".jsonc") });
+    if (parsed && typeof parsed === "object") cfgList.push(parsed);
+  };
+  if (hasNonEmptyString(env?.OPENCODE_CONFIG)) {
+    pushCfgPath(resolveUserPath(env.OPENCODE_CONFIG, homeDir));
+  }
+  for (const loc of locations) {
+    for (const cp of loc.configPaths || []) pushCfgPath(cp);
+  }
+  const primaryCfg = cfgList[0] || null;
 
-  const defaultFullModel = String(opencodeCfg?.model || "").trim();
-  const smallModel = String(opencodeCfg?.small_model || "").trim();
+  const defaultFullModel = String(primaryCfg?.model || "").trim();
+  const smallModel = String(primaryCfg?.small_model || "").trim();
   let defaultProviderId = "";
   let defaultModelId = defaultFullModel;
   if (defaultFullModel.includes("/")) {
@@ -1511,8 +1588,8 @@ export async function collectOpenCodeQuota({
     });
   }
 
-  // 1. Parse auth.json
-  if (authData && typeof authData === "object") {
+  // 1. Parse auth.json across all locations
+  for (const authData of authPayloads) {
     for (const [pid, val] of Object.entries(authData)) {
       const cred = extractCredentialFromAny(val);
       if (!cred.hasCredential) continue;
@@ -1538,8 +1615,9 @@ export async function collectOpenCodeQuota({
     }
   }
 
-  // 2. Parse opencode.json / opencode.jsonc provider block
-  if (opencodeCfg?.provider && typeof opencodeCfg.provider === "object") {
+  // 2. Parse opencode.json / opencode.jsonc provider blocks across all locations
+  for (const opencodeCfg of cfgList) {
+    if (!opencodeCfg?.provider || typeof opencodeCfg.provider !== "object") continue;
     for (const [pid, pObj] of Object.entries(opencodeCfg.provider)) {
       if (!pObj || typeof pObj !== "object" || pObj.enabled === false) continue;
       const baseUrl = String(pObj.options?.baseURL || pObj.options?.baseUrl || pObj.api || "");
@@ -1610,7 +1688,7 @@ export async function collectOpenCodeQuota({
     }
   }
 
-  // 4. OpenCode DB control_account / account fallback
+  // 4. OpenCode DB control_account / account or host desktop auth fallback
   if (dbStats.accountLoggedIn && officialItems.length === 0) {
     officialItems.push({
       id: "opencode-account",
@@ -1620,6 +1698,19 @@ export async function collectOpenCodeQuota({
       hasCredential: true,
       models: [],
     });
+  }
+  if (officialItems.length === 0) {
+    const loggedInHost = locations.find((l) => l.hostLoggedIn);
+    if (loggedInHost) {
+      officialItems.push({
+        id: loggedInHost.hostId || "host-account",
+        name: loggedInHost.hostLabel || "Host Account",
+        host: loggedInHost.hostId || "local",
+        authKind: "host_desktop",
+        hasCredential: true,
+        models: [],
+      });
+    }
   }
 
   // 5. Merge cc-switch providers (app_type = 'opencode')
@@ -1730,11 +1821,22 @@ export async function collectOpenCodeQuota({
   }
 
   const activeProvider = pickActiveProvider(providers);
+  const embeddedHosts = Array.from(
+    new Set(locations.filter((l) => l.kind === "host_bundled" && l.hostLabel).map((l) => l.hostLabel))
+  );
 
   return {
-    hasAnyConfig: Boolean(authData || opencodeCfg || officialLoggedIn || thirdPartyProbed.length > 0 || dbStats.sessionCount > 0),
+    hasAnyConfig: Boolean(
+      authPayloads.length > 0 ||
+        cfgList.length > 0 ||
+        officialLoggedIn ||
+        thirdPartyProbed.length > 0 ||
+        dbStats.sessionCount > 0 ||
+        embeddedHosts.length > 0
+    ),
     quotaSupported: false,
     quotaStatus,
+    ...(embeddedHosts.length > 0 ? { embeddedHosts } : {}),
     ...(activeProvider ? { activeProvider } : {}),
     officialAuth: {
       loggedIn: officialLoggedIn,

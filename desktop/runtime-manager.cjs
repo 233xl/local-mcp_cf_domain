@@ -8893,6 +8893,10 @@ class RuntimeManager extends EventEmitter {
       else if (dirRecord?.linked) status = "linked";
       else if (detected) status = "detected";
 
+      const hostLabel = agentRecord?.hostLabel || acpRecord?.hostLabel || "";
+      const hostId = agentRecord?.hostId || acpRecord?.hostId || "";
+      const embeddedHosts = Array.isArray(agentRecord?.embeddedHosts) ? agentRecord.embeddedHosts : [];
+
       catalogRows.push({
         id: entry.id,
         label: entry.label,
@@ -8905,6 +8909,9 @@ class RuntimeManager extends EventEmitter {
         agentIssue: agentRecord?.issue || null,
         agentNextStep: agentRecord?.nextStep || "",
         agentActivationMode: agentRecord?.activationMode || (acpSupported ? "acp" : ""),
+        ...(hostId ? { hostId } : {}),
+        ...(hostLabel ? { hostLabel } : {}),
+        ...(embeddedHosts.length > 0 ? { embeddedHosts } : {}),
         skillDir,
         executable,
         openTargetPath,
@@ -8934,6 +8941,8 @@ class RuntimeManager extends EventEmitter {
         agentIssue: null,
         agentNextStep: "",
         agentActivationMode: "acp",
+        ...(acp.hostId ? { hostId: acp.hostId } : {}),
+        ...(acp.hostLabel ? { hostLabel: acp.hostLabel } : {}),
         skillDir: "",
         executable,
         openTargetPath,
