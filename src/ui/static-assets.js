@@ -74,6 +74,7 @@ export const UI_STATIC_ASSET_DEFS = Object.freeze([
   { routePath: "/assets/composer-attachments.js", relFile: "composer-attachments.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
   { routePath: "/assets/mobile-nav-helpers.js", relFile: "mobile-nav-helpers.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
   { routePath: "/assets/toast-queue.js", relFile: "toast-queue.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
+  { routePath: "/assets/webrtc-p2p.js", relFile: "webrtc-p2p.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
   { routePath: "/assets/workspace-kit.js", relFile: "workspace-kit.js", root: "public", contentType: "application/javascript; charset=utf-8", kind: "js" },
   { routePath: "/assets/copy.js", relFile: "copy.js", root: "ui", contentType: "application/javascript; charset=utf-8", kind: "js" },
   { routePath: "/assets/manifest.json", relFile: "manifest.json", root: "public", contentType: "application/manifest+json; charset=utf-8", kind: "manifest" },

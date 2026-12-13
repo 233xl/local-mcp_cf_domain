@@ -674,14 +674,21 @@ with sync_playwright() as p:
     assert page2.evaluate("() => window.location.pathname") == deep_path
     assert "is-mobile-detail" in (page2.locator("#cockpit-shell").get_attribute("class") or "")
 
-    # Return to mobile list view, open ... menu on relayed session -> must show 云端中转 (never WebSocket or 直连)
+    # Return to mobile list view, open ... menu on relayed session -> shows 云端中转 before WebRTC upgrade or 局域网直连/P2P 直连 once real P2P DataChannel upgrades (never 本机直连/WebSocket/SSE)
     page2.click('.mobile-back-btn')
     page2.wait_for_selector('.topbar-actions [data-action="toggle-topbar-menu"]', state="visible", timeout=3000)
     page2.click('.topbar-actions [data-action="toggle-topbar-menu"]')
     page2.wait_for_selector('.topbar-more-net-card [data-net-field="proto"]', timeout=3000)
-    relay_label = page2.locator('.topbar-more-net-card [data-net-field="proto"]').inner_text().strip()
-    assert relay_label == "云端中转", f"Expected 云端中转 for relayed session, got: {relay_label}"
-    assert "WebSocket" not in relay_label and "SSE" not in relay_label
+    relay_state = page2.evaluate("""() => ({
+        label: (document.querySelector('.topbar-more-net-card [data-net-field="proto"]')?.textContent || '').trim(),
+        p2pActive: Boolean(window.__lmcpNetMetrics?.p2pActive),
+    })""")
+    relay_label = relay_state["label"]
+    if relay_state["p2pActive"]:
+        assert relay_label in ("局域网直连", "P2P 直连"), f"Expected P2P upgraded label when p2pActive=true, got: {relay_state}"
+    else:
+        assert relay_label == "云端中转", f"Expected 云端中转 for relayed session, got: {relay_state}"
+    assert "本机直连" not in relay_label and "WebSocket" not in relay_label and "WebRTC" not in relay_label and "SSE" not in relay_label
 
     ctx2.close()
     ctx.close()

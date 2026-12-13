@@ -41,6 +41,7 @@ import {
   resolveToastDuration,
   TOAST_EXIT_ANIM_MS,
 } from "/assets/toast-queue.js";
+import { createBrowserWebRtcP2pClient } from "/assets/webrtc-p2p.js";
 import {
   captureTimelineReadingAnchor,
   getReadingAnchor as getStoredReadingAnchor,
@@ -589,6 +590,15 @@ const state = {
     lastMeasuredAt: 0,
     transportMode: "ws",
     linkRoute: "",
+    routeType: "relay",
+    p2pActive: false,
+    p2pState: "idle",
+    p2pUpgradeCount: 0,
+    p2pDowngradeCount: 0,
+    p2pRpcCount: 0,
+    p2pEventCount: 0,
+    p2pPeerId: "",
+    p2pPair: null,
     wsOpenCount: 0,
     sseOpenCount: 0,
     reconnectCount: 0,
@@ -747,6 +757,9 @@ const workspaceContextMemMap = loadWorkspaceContextsMap(getSafeLocalStorage());
 let liveWs = null;
 let liveSse = null;
 let liveMode = "ws";
+let liveWebRtcEnabled = true;
+let liveWebRtcIceServers = [];
+let liveWebRtcUpgradeTimer = null;
 let wsSupported = typeof WebSocket === "function";
 let wsEverOpened = false;
 let wsConsecutiveOpenFailures = 0;
@@ -1705,9 +1718,114 @@ function nowPerfMs() {
 const NET_ALERT_GRACE_MS = 4500;
 const WS_HEARTBEAT_VISIBLE_MS = 25_000;
 const WS_HEARTBEAT_HIDDEN_MS = 60_000;
+const P2P_HEARTBEAT_VISIBLE_MS = 10_000;
+const P2P_HEARTBEAT_HIDDEN_MS = 30_000;
 const RECONNECT_BACKOFF_STEPS_MS = [300, 900, 2000, 3500, 5000];
 
+function resolveP2pLinkRouteOverride(p2pRouteKind) {
+  const baseRoute = resolveNetworkLinkRoute({
+    hostname: typeof window !== "undefined" ? window.location?.hostname || "" : "",
+    connectionMode: state.connectionMode,
+    isLoopback: state.isLoopback,
+    linkRouteOverride: "",
+  });
+  if (p2pRouteKind === "p2p") return "p2p";
+  if (p2pRouteKind === "lan") {
+    return baseRoute === "local" ? "local" : "lan";
+  }
+  return "";
+}
+
+const liveP2p = createBrowserWebRtcP2pClient({
+  sendSignal(payload) {
+    if (!liveWs || liveWs.readyState !== WebSocket.OPEN) return false;
+    try {
+      liveWs.send(JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  canUpgrade() {
+    return Boolean(
+      liveWebRtcEnabled &&
+        state.authenticated &&
+        !document.hidden &&
+        liveMode === "ws" &&
+        liveWs &&
+        liveWs.readyState === WebSocket.OPEN &&
+        state.netStats.online !== false
+    );
+  },
+  onStateChange(info) {
+    const ns = state.netStats;
+    ns.p2pState = info.state || "idle";
+    ns.p2pActive = Boolean(info.active);
+    ns.routeType = info.active ? (info.routeKind === "lan" ? "lan" : "p2p") : "relay";
+    ns.linkRoute = info.active ? resolveP2pLinkRouteOverride(ns.routeType) : "";
+    ns.p2pPeerId = info.peerId || "";
+    ns.p2pPair = info.pair || null;
+    syncNetMetricsSnapshot();
+  },
+  onActivated({ routeKind, rttMs, pair, peerId }) {
+    const ns = state.netStats;
+    ns.p2pActive = true;
+    ns.p2pState = "open";
+    ns.routeType = routeKind === "lan" ? "lan" : "p2p";
+    ns.linkRoute = resolveP2pLinkRouteOverride(ns.routeType);
+    ns.p2pUpgradeCount += 1;
+    ns.p2pPeerId = peerId || "";
+    ns.p2pPair = pair || null;
+    liveLastMessageAt = Date.now();
+    if (Number.isFinite(Number(rttMs))) {
+      recordNetworkRtt(rttMs);
+    } else {
+      patchNetworkStatusPill();
+    }
+    scheduleLiveHeartbeat();
+  },
+  onRouteChanged({ routeKind, pair }) {
+    const ns = state.netStats;
+    if (!ns.p2pActive) return;
+    ns.routeType = routeKind === "lan" ? "lan" : "p2p";
+    ns.linkRoute = resolveP2pLinkRouteOverride(ns.routeType);
+    ns.p2pPair = pair || ns.p2pPair;
+    patchNetworkStatusPill();
+  },
+  onDowngraded() {
+    const ns = state.netStats;
+    ns.p2pActive = false;
+    ns.routeType = "relay";
+    ns.linkRoute = "";
+    ns.p2pDowngradeCount += 1;
+    ns.p2pPeerId = "";
+    ns.p2pPair = null;
+    patchNetworkStatusPill();
+    scheduleLiveHeartbeat();
+  },
+  onMessage(msg) {
+    state.netStats.p2pEventCount += 1;
+    void handleLiveServerMessage(msg);
+  },
+});
+
+function scheduleWebRtcUpgrade(delayMs = 150) {
+  clearTimeout(liveWebRtcUpgradeTimer);
+  liveWebRtcUpgradeTimer = null;
+  if (!liveWebRtcEnabled || !state.authenticated || document.hidden) return;
+  if (liveMode !== "ws" || !liveWs || liveWs.readyState !== WebSocket.OPEN) return;
+  if (liveP2p.isActive()) return;
+  liveWebRtcUpgradeTimer = setTimeout(() => {
+    liveWebRtcUpgradeTimer = null;
+    if (!liveWebRtcEnabled || !state.authenticated || document.hidden) return;
+    if (liveMode !== "ws" || !liveWs || liveWs.readyState !== WebSocket.OPEN) return;
+    if (liveP2p.isActive()) return;
+    void liveP2p.startUpgrade({ iceServers: liveWebRtcIceServers });
+  }, delayMs);
+}
+
 function isLiveTransportOpen() {
+  if (liveP2p.isActive()) return true;
   if (liveMode === "ws") {
     return Boolean(liveWs && liveWs.readyState === WebSocket.OPEN);
   }
@@ -1735,6 +1853,15 @@ function syncNetMetricsSnapshot() {
     window.__lmcpNetMetrics = {
       mode: liveMode,
       linkRoute,
+      routeType: ns.p2pActive ? (ns.routeType === "lan" ? "lan" : "p2p") : "relay",
+      p2pActive: Boolean(ns.p2pActive),
+      p2pState: ns.p2pState || "idle",
+      p2pUpgradeCount: Number(ns.p2pUpgradeCount || 0),
+      p2pDowngradeCount: Number(ns.p2pDowngradeCount || 0),
+      p2pRpcCount: Number(ns.p2pRpcCount || 0),
+      p2pEventCount: Number(ns.p2pEventCount || 0),
+      p2pPeerId: ns.p2pPeerId || "",
+      p2pPair: ns.p2pPair || null,
       state: state.transportState,
       clientId: state.transportClientId,
       wsOpenCount: Number(ns.wsOpenCount || 0),
@@ -2071,12 +2198,23 @@ async function measureHttpPing({ record = true } = {}) {
   return null;
 }
 
+async function measurePreferredLinkPing(timeoutMs = 3500, { record = true } = {}) {
+  if (liveP2p.isActive()) {
+    const p2pRes = await liveP2p.measurePing(timeoutMs);
+    if (p2pRes && Number.isFinite(Number(p2pRes.rttMs))) {
+      if (record) recordNetworkRtt(p2pRes.rttMs);
+      return p2pRes.rttMs;
+    }
+  }
+  if (liveMode === "ws" && liveWs && liveWs.readyState === WebSocket.OPEN) {
+    return measureWsPing(timeoutMs, { record });
+  }
+  return measureHttpPing({ record });
+}
+
 async function measureQuietBaselinePing() {
   if (!state.authenticated || !isLiveTransportOpen()) return null;
-  const pingOnce = () =>
-    liveMode === "ws" && liveWs && liveWs.readyState === WebSocket.OPEN
-      ? measureWsPing(3500, { record: false })
-      : measureHttpPing({ record: false });
+  const pingOnce = () => measurePreferredLinkPing(3500, { record: false });
   const first = await pingOnce();
   if (first === null) return null;
   if (first >= 350 && state.authenticated && isLiveTransportOpen()) {
@@ -2111,12 +2249,13 @@ async function runActiveLinkProbe() {
     if (!isLiveTransportOpen() && state.authenticated) {
       startLiveTransport();
     }
+    if (!liveP2p.isActive() && liveMode === "ws" && liveWs && liveWs.readyState === WebSocket.OPEN) {
+      liveP2p.resetRetries();
+      scheduleWebRtcUpgrade(50);
+    }
     const samples = [];
     for (let i = 0; i < 3; i += 1) {
-      const rtt =
-        liveMode === "ws" && liveWs && liveWs.readyState === WebSocket.OPEN
-          ? await measureWsPing(3500, { record: false })
-          : await measureHttpPing({ record: false });
+      const rtt = await measurePreferredLinkPing(3500, { record: false });
       if (rtt !== null) samples.push(rtt);
     }
     if (samples.length > 0) {
@@ -2131,8 +2270,99 @@ async function runActiveLinkProbe() {
   }
 }
 
+function resolveP2pRpcRequest(url, options = {}) {
+  if (!liveP2p.isActive() || options.bypassP2p === true || options.signal?.aborted) return null;
+  const method = String(options.method || "GET").toUpperCase();
+  let parsed;
+  try {
+    parsed = new URL(url, window.location.origin);
+  } catch {
+    return null;
+  }
+  if (parsed.origin !== window.location.origin) return null;
+  const p = parsed.pathname;
+
+  if (method === "GET" && p === "/api/ui/ping") {
+    return { rpcMethod: "ping", params: {} };
+  }
+  if (method === "GET" && p === "/api/ui/shell/list") {
+    return { rpcMethod: "shell_list", params: {} };
+  }
+  if (method === "GET" && p === "/api/ui/shell/output") {
+    return {
+      rpcMethod: "shell_output",
+      params: {
+        id: parsed.searchParams.get("id") || "",
+        since: Number(parsed.searchParams.get("since") || 0),
+      },
+    };
+  }
+  if (method === "GET" && p === "/api/ui/sessions") {
+    const detail = parsed.searchParams.get("detail") || "";
+    if (detail) {
+      return {
+        rpcMethod: "session_detail",
+        params: {
+          detail,
+          step: parsed.searchParams.get("step") || "",
+          before: Number(parsed.searchParams.get("before") || 0) || 0,
+          limit: Number(parsed.searchParams.get("limit") || 0) || 0,
+          version: parsed.searchParams.get("version") || "",
+          includeStepDetails: parsed.searchParams.get("includeStepDetails") === "1",
+        },
+      };
+    }
+    return {
+      rpcMethod: "sessions_list",
+      params: { query: parsed.searchParams.toString() },
+    };
+  }
+  if (method === "POST" && (p === "/api/ui/shell/input" || p === "/api/ui/shell/interrupt" || p === "/api/ui/shell/clear" || p === "/api/ui/shell/complete")) {
+    let bodyObj = {};
+    if (typeof options.body === "string" && options.body.trim()) {
+      try {
+        bodyObj = JSON.parse(options.body);
+      } catch {
+        return null;
+      }
+    }
+    const rpcName =
+      p === "/api/ui/shell/input"
+        ? "shell_input"
+        : p === "/api/ui/shell/interrupt"
+        ? "shell_interrupt"
+        : p === "/api/ui/shell/clear"
+        ? "shell_clear"
+        : "shell_complete";
+    return { rpcMethod: rpcName, params: bodyObj };
+  }
+  return null;
+}
+
 async function apiFetch(url, options = {}) {
   const t0 = nowPerfMs();
+  const p2pRpc = resolveP2pRpcRequest(url, options);
+  if (p2pRpc) {
+    try {
+      const rpcRes = await liveP2p.sendRpc(p2pRpc.rpcMethod, p2pRpc.params, { timeoutMs: 4000 });
+      state.netStats.p2pRpcCount += 1;
+      syncNetMetricsSnapshot();
+      if (options.trackRtt === true) {
+        recordNetworkRtt(nowPerfMs() - t0);
+      } else {
+        state.netStats.online = true;
+        if (state.netStats.consecutiveFailures > 0) {
+          state.netStats.consecutiveFailures = 0;
+          if (isLiveTransportOpen()) {
+            clearNetworkGraceAlert({ patch: true });
+          }
+        }
+      }
+      return { status: rpcRes.status, ok: rpcRes.ok, data: rpcRes.data ?? {} };
+    } catch {
+      // Transparent 0ms fallback to HTTP fetch if P2P closes or times out mid-flight.
+    }
+  }
   let res;
   try {
     res = await fetch(url, {
@@ -5923,6 +6153,9 @@ function bindVisibilitySyncEngine() {
       startLiveTransport();
     } else {
       scheduleInitialBaselinePing(250);
+      if (!liveP2p.isActive() && liveMode === "ws") {
+        scheduleWebRtcUpgrade(350);
+      }
     }
     void syncVisibleCockpitState({ reason: "resume" });
   });
@@ -5941,6 +6174,7 @@ function bindVisibilitySyncEngine() {
     state.netStats.consecutiveFailures = 0;
     if (!state.authenticated) return;
     liveReconnectAttempts = 0;
+    liveP2p.resetRetries();
     if (!isLiveTransportOpen()) {
       state.netStats.showOfflineAlert = false;
       patchNetworkStatusPill();
@@ -5948,6 +6182,11 @@ function bindVisibilitySyncEngine() {
     } else {
       clearNetworkGraceAlert({ patch: true });
       scheduleInitialBaselinePing(250);
+      if (liveP2p.isActive()) {
+        void liveP2p.measurePing(1500);
+      } else if (liveMode === "ws") {
+        scheduleWebRtcUpgrade(600);
+      }
     }
     if (!document.hidden) {
       void syncVisibleCockpitState({ reason: "resume" });
@@ -5956,8 +6195,23 @@ function bindVisibilitySyncEngine() {
   window.addEventListener("offline", () => {
     state.netStats.online = false;
     state.netStats.showOfflineAlert = true;
+    if (liveP2p.isActive()) {
+      liveP2p.downgrade("browser_offline", { notifyServer: false, scheduleRetry: false });
+    }
     patchNetworkStatusPill();
   });
+  try {
+    const netConn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    netConn?.addEventListener?.("change", () => {
+      if (!state.authenticated || state.netStats.online === false) return;
+      liveP2p.resetRetries();
+      if (liveP2p.isActive()) {
+        void liveP2p.measurePing(1500);
+      } else if (liveMode === "ws" && liveWs && liveWs.readyState === WebSocket.OPEN) {
+        scheduleWebRtcUpgrade(700);
+      }
+    });
+  } catch {}
 }
 
 function buildCurrentSubscriptionPayload({ forceCatchup = false } = {}) {
@@ -6214,11 +6468,16 @@ function scheduleLiveHeartbeat() {
   clearTimeout(livePingTimer);
   livePingTimer = null;
   if (!state.authenticated || !isLiveTransportOpen()) return;
-  const intervalMs = document.hidden ? WS_HEARTBEAT_HIDDEN_MS : WS_HEARTBEAT_VISIBLE_MS;
+  const p2pUp = liveP2p.isActive();
+  const intervalMs = p2pUp
+    ? (document.hidden ? P2P_HEARTBEAT_HIDDEN_MS : P2P_HEARTBEAT_VISIBLE_MS)
+    : (document.hidden ? WS_HEARTBEAT_HIDDEN_MS : WS_HEARTBEAT_VISIBLE_MS);
   livePingTimer = setTimeout(async () => {
     livePingTimer = null;
     if (!state.authenticated || !isLiveTransportOpen()) return;
-    if (liveMode === "ws") {
+    if (liveP2p.isActive()) {
+      await measurePreferredLinkPing(3000, { record: true });
+    } else if (liveMode === "ws") {
       await measureWsPing(5000);
     } else {
       await measureHttpPing();
@@ -6245,7 +6504,9 @@ function startLiveWatchdog() {
   liveWatchdogTimer = setInterval(() => {
     if (!state.authenticated || document.hidden) return;
     const silentMs = Date.now() - liveLastMessageAt;
-    if (liveMode === "ws" && liveWs && liveWs.readyState === WebSocket.OPEN && silentMs > 30_000) {
+    if (liveP2p.isActive() && silentMs > 25_000) {
+      void measurePreferredLinkPing(3500, { record: true });
+    } else if (liveMode === "ws" && liveWs && liveWs.readyState === WebSocket.OPEN && silentMs > 30_000) {
       void measureWsPing(3500);
     } else if (liveMode === "sse" && liveSse && liveSse.readyState === 1 && silentMs > 32_000) {
       void measureHttpPing().then((rtt) => {
@@ -6267,6 +6528,19 @@ function syncLiveSubscription({ forceCatchup = false } = {}) {
     payload.terminalId !== liveSubscribed.terminalId ||
     payload.workspaceCwd !== liveSubscribed.workspaceCwd;
   if (!changed) return;
+
+  if (liveP2p.isActive()) {
+    liveSubscribed = {
+      sessionId: payload.sessionId,
+      terminalId: payload.terminalId,
+      workspaceCwd: payload.workspaceCwd,
+    };
+    state.netStats.subscribeCount += 1;
+    syncNetMetricsSnapshot();
+    if (liveP2p.sendJson({ type: "subscribe", ...payload })) {
+      return;
+    }
+  }
 
   if (liveMode === "ws" && liveWs && liveWs.readyState === WebSocket.OPEN) {
     liveSubscribed = {
@@ -6314,6 +6588,16 @@ async function handleLiveServerMessage(msg) {
   if (!msg || typeof msg !== "object") return;
   liveLastMessageAt = Date.now();
 
+  if (
+    msg.type === "webrtc_answer" ||
+    msg.type === "webrtc_ice" ||
+    msg.type === "webrtc_error" ||
+    msg.type === "p2p_downgraded"
+  ) {
+    void liveP2p.handleSignalMessage(msg);
+    return;
+  }
+
   if (msg.type === "pong") {
     const entry = msg.ts !== undefined && msg.ts !== null ? pendingWsPings.get(msg.ts) : null;
     if (entry) {
@@ -6350,6 +6634,10 @@ async function handleLiveServerMessage(msg) {
       state.transportMode = msg.transport;
       state.netStats.transportMode = msg.transport;
     }
+    if (msg.webrtc && typeof msg.webrtc === "object") {
+      liveWebRtcEnabled = msg.webrtc.enabled !== false;
+      liveWebRtcIceServers = Array.isArray(msg.webrtc.iceServers) ? msg.webrtc.iceServers : [];
+    }
     liveSubscribed = {
       sessionId: String(msg.sessionId || ""),
       terminalId: String(msg.terminalId || ""),
@@ -6359,6 +6647,10 @@ async function handleLiveServerMessage(msg) {
     clearNetworkGraceAlert({ patch: true });
     scheduleAdaptiveBackupPoll();
     syncLiveSubscription();
+    if (msg.transport === "ws" && liveWebRtcEnabled) {
+      liveP2p.resetRetries();
+      scheduleWebRtcUpgrade(150);
+    }
     if (
       state.selectedId &&
       (!state.activeDetail ||
@@ -6416,6 +6708,9 @@ async function handleLiveServerMessage(msg) {
 
 function closeActiveSocketsOnly() {
   clearPendingWsPings();
+  clearTimeout(liveWebRtcUpgradeTimer);
+  liveWebRtcUpgradeTimer = null;
+  liveP2p.destroy();
   clearTimeout(liveInitialPingTimer);
   liveInitialPingTimer = null;
   clearTimeout(livePingTimer);
@@ -6504,6 +6799,9 @@ function connectWebSocket() {
     const handleWsDown = () => {
       if (liveWs !== ws) return;
       liveWs = null;
+      clearTimeout(liveWebRtcUpgradeTimer);
+      liveWebRtcUpgradeTimer = null;
+      liveP2p.downgrade("ws_down", { notifyServer: false, scheduleRetry: false });
       clearPendingWsPings();
       clearTimeout(livePingTimer);
       livePingTimer = null;

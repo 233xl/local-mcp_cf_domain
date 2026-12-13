@@ -46,6 +46,7 @@ import { createSessionController } from "./sessions.js";
 import { DEFAULT_DETAIL_PAGE_LIMIT } from "./sessions/io-cache.js";
 import { createShellManager } from "./shell-manager.js";
 import { createUiStaticAssets, UI_STATIC_ASSET_DEFS } from "./static-assets.js";
+import { DEFAULT_BROWSER_ICE_SERVERS, WebRtcPeerManager } from "./webrtc/peer-session.js";
 import { parseSessionFilterValues } from "./ui-db.js";
 
 const UI_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -371,11 +372,28 @@ export function createUiRouter({
   publicDir = PUBLIC_DIR,
   publicDistDir,
   uiDir = UI_DIR,
+  webrtc = {},
 }) {
   const loginFailures = new Map();
   const sseClients = new Map();
   const wsClients = new Map();
+  const wsClientsById = new Map();
   const sseClientsById = new Map();
+  const browserIceServers = Array.isArray(webrtc?.browserIceServers)
+    ? webrtc.browserIceServers
+    : webrtc?.enableStun === false
+    ? []
+    : DEFAULT_BROWSER_ICE_SERVERS;
+  const webrtcMgr = new WebRtcPeerManager({
+    maxPeersPerClient: webrtc?.maxPeersPerClient ?? 2,
+    maxTotalPeers: webrtc?.maxTotalPeers ?? 32,
+    stunServers: webrtc?.stunServers,
+    enableIpv6: webrtc?.enableIpv6 ?? true,
+    enableStun: webrtc?.enableStun ?? true,
+    stunTimeoutMs: webrtc?.stunTimeoutMs ?? 1500,
+    handshakeTimeoutMs: webrtc?.handshakeTimeoutMs ?? 12_000,
+    idleTimeoutMs: webrtc?.idleTimeoutMs ?? 45_000,
+  });
   const sessionCtl = createSessionController({ config, agentHub, homeDir, dbPath });
   const sessionStream = createSessionStreamManager({ sessionCtl });
   const shellMgr = createShellManager({ config });
@@ -430,11 +448,42 @@ export function createUiRouter({
     return /^[A-Za-z0-9_-]{8,96}$/.test(clean) ? clean : randomUUID();
   }
 
+  function detachP2pFromMeta(meta, { closePeer = false, reason = "downgraded", notifyWs = false } = {}) {
+    if (!meta) return;
+    const oldPeer = meta.p2pPeer;
+    const wasP2p = meta.activeTransport === "p2p" || Boolean(oldPeer);
+    meta.activeTransport = meta.kind;
+    meta.p2pPeer = null;
+    meta.p2pRouteKind = "";
+    if (closePeer && oldPeer) {
+      try {
+        oldPeer.close(reason);
+      } catch {}
+    }
+    if (notifyWs && wasP2p && meta.kind === "ws" && meta.transport && !meta.transport.closed) {
+      try {
+        meta.transport.sendJson({
+          type: "p2p_downgraded",
+          reason,
+          peerId: oldPeer?.peerId || "",
+          time: new Date().toISOString(),
+        });
+      } catch {}
+    }
+  }
+
   function cleanupLiveClient(meta) {
     if (!meta) return;
     sessionStream.unsubscribe(meta);
+    detachP2pFromMeta(meta, { closePeer: true, reason: "client_closed", notifyWs: false });
+    if (meta.id) {
+      webrtcMgr.closeClientPeers(meta.id, "client_closed");
+    }
     if (meta.kind === "ws") {
       wsClients.delete(meta.transport);
+      if (meta.id && wsClientsById.get(meta.id) === meta) {
+        wsClientsById.delete(meta.id);
+      }
       return;
     }
     sseClients.delete(meta.transport);
@@ -445,6 +494,16 @@ export function createUiRouter({
 
   function sendToLiveClient(meta, eventObj, prebuiltSsePayload = "", prebuiltJson = "") {
     if (!meta) return false;
+    if (meta.activeTransport === "p2p" && meta.p2pPeer) {
+      if (meta.p2pPeer.isOpen()) {
+        const text = prebuiltJson || JSON.stringify(eventObj);
+        if (meta.p2pPeer.sendText(text)) {
+          return true;
+        }
+      }
+      // 0ms seamless downgrade to relay transport without dropping the event.
+      detachP2pFromMeta(meta, { closePeer: true, reason: "p2p_send_failed", notifyWs: true });
+    }
     if (meta.kind === "ws") {
       const ws = meta.transport;
       if (!ws || ws.closed) {
@@ -477,7 +536,10 @@ export function createUiRouter({
     const meta = {
       id: clientId,
       kind,
+      activeTransport: kind,
       transport,
+      p2pPeer: null,
+      p2pRouteKind: "",
       secretKey: String(config.state.secretKey || ""),
       connectionMode: config.state.connectionMode,
       sessionId: String(sessionId || "").trim(),
@@ -552,7 +614,7 @@ export function createUiRouter({
   }
 
   function revokeStaleLiveClients() {
-    if (sseClients.size === 0 && wsClients.size === 0) return;
+    if (sseClients.size === 0 && wsClients.size === 0 && webrtcMgr.getActiveCount() === 0) return;
     if (config.state.connectionMode === "local") return;
     const activeSecret = String(config.state.secretKey || "");
     const revokedPayload = { type: "auth_revoked", time: new Date().toISOString() };
@@ -571,6 +633,11 @@ export function createUiRouter({
     }
     for (const [ws, meta] of Array.from(wsClients.entries())) {
       if (meta.secretKey !== activeSecret) {
+        if (meta.p2pPeer?.isOpen()) {
+          try {
+            meta.p2pPeer.sendText(revokedJson);
+          } catch {}
+        }
         cleanupLiveClient(meta);
         try {
           ws.sendText(revokedJson);
@@ -578,6 +645,14 @@ export function createUiRouter({
         try {
           ws.close(1008, "auth_revoked");
         } catch {}
+      }
+    }
+    for (const peer of Array.from(webrtcMgr.peers.values())) {
+      if (peer._secretKey && peer._secretKey !== activeSecret) {
+        try {
+          if (peer.isOpen()) peer.sendText(revokedJson);
+        } catch {}
+        peer.close("auth_revoked");
       }
     }
   }
@@ -687,6 +762,219 @@ export function createUiRouter({
     const method = String(req.method || "GET").toUpperCase();
     if (method === "GET" || method === "HEAD" || method === "OPTIONS") return true;
     return checkSameOriginRequest(req);
+  }
+
+  async function executeLiveRpc(method, rawParams = {}) {
+    const params = rawParams && typeof rawParams === "object" ? rawParams : {};
+    if (method === "ping") {
+      return { status: 200, ok: true, data: { ok: true, t: Date.now() } };
+    }
+    if (method === "shell_list") {
+      return { status: 200, ok: true, data: { ok: true, shells: shellMgr.listShells() } };
+    }
+    if (method === "shell_output") {
+      try {
+        const id = String(params.id || "").trim();
+        const since = Number(params.since || 0);
+        const data = shellMgr.readOutput(id, since);
+        return { status: 200, ok: true, data: { ok: true, ...data } };
+      } catch (err) {
+        return { status: 404, ok: false, data: { ok: false, error: err.message || "Shell not found" } };
+      }
+    }
+    if (method === "shell_input") {
+      try {
+        const shell = shellMgr.sendInput(params.id, params.data, {
+          echo: params.echo !== false,
+          signal: params.signal ? String(params.signal) : "",
+        });
+        return { status: 200, ok: true, data: { ok: true, shell } };
+      } catch (err) {
+        return { status: 400, ok: false, data: { ok: false, error: err.message || "Failed to send input" } };
+      }
+    }
+    if (method === "shell_complete") {
+      try {
+        const result = await shellMgr.completeInput(params.id, params.line, params.cursor);
+        return { status: 200, ok: true, data: result };
+      } catch (err) {
+        return { status: 400, ok: false, data: { ok: false, error: err.message || "Failed to complete shell input" } };
+      }
+    }
+    if (method === "shell_interrupt") {
+      try {
+        const shell = shellMgr.interruptShell(params.id);
+        return { status: 200, ok: true, data: { ok: true, shell } };
+      } catch (err) {
+        return { status: 400, ok: false, data: { ok: false, error: err.message || "Failed to interrupt shell" } };
+      }
+    }
+    if (method === "shell_clear") {
+      try {
+        const shell = shellMgr.clearBuffer(params.id);
+        return { status: 200, ok: true, data: { ok: true, shell } };
+      } catch (err) {
+        return { status: 400, ok: false, data: { ok: false, error: err.message || "Failed to clear shell" } };
+      }
+    }
+    if (method === "sessions_list") {
+      const qs = new URLSearchParams();
+      if (typeof params.query === "string") {
+        const parsedQs = new URLSearchParams(params.query.replace(/^\?/, ""));
+        for (const [k, v] of parsedQs.entries()) qs.append(k, v);
+      } else {
+        for (const [k, v] of Object.entries(params)) {
+          if (v === undefined || v === null || v === "") continue;
+          if (Array.isArray(v)) {
+            for (const item of v) qs.append(k, String(item));
+          } else {
+            qs.set(k, String(v));
+          }
+        }
+      }
+      const listing = sessionCtl.listSessions(buildSessionListQuery(qs));
+      return { status: 200, ok: true, data: { ok: true, ...listing } };
+    }
+    if (method === "session_detail") {
+      const detailId = String(params.detail || params.id || "").trim();
+      if (!detailId) {
+        return { status: 400, ok: false, data: { ok: false, error: "Missing detail id" } };
+      }
+      const stepId = String(params.step || "").trim();
+      if (stepId) {
+        const stepDetail = sessionCtl.getSessionStepDetail(detailId, stepId);
+        if (!stepDetail) {
+          return { status: 404, ok: false, data: { ok: false, error: "Step detail not found" } };
+        }
+        return { status: 200, ok: true, data: { ok: true, ...stepDetail } };
+      }
+      const before = Number(params.before || 0) || 0;
+      const rawLimit = Number(params.limit || 0);
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.floor(rawLimit)) : DEFAULT_DETAIL_PAGE_LIMIT;
+      const version = String(params.version || "");
+      const includeStepDetails = params.includeStepDetails === true || params.includeStepDetails === "1";
+      const detail = sessionCtl.getSessionDetail(detailId, { before, limit, version, includeStepDetails });
+      return { status: 200, ok: true, data: { ok: true, ...detail } };
+    }
+    return { status: 404, ok: false, data: { ok: false, error: "Unsupported RPC method" } };
+  }
+
+  function handleLiveProtocolMessage(meta, msg, { via = "ws", peer = null } = {}) {
+    if (!msg || typeof msg !== "object") return;
+    syncSecretRotationState();
+    const activeSecret = String(config.state.secretKey || "");
+    if (config.state.connectionMode !== "local") {
+      const boundSecret = meta ? meta.secretKey : peer?._secretKey || "";
+      if (boundSecret && boundSecret !== activeSecret) {
+        if (peer) peer.close("auth_revoked");
+        if (meta) cleanupLiveClient(meta);
+        return;
+      }
+    }
+
+    const reply = (payload) => {
+      if (via === "p2p" && peer) {
+        return peer.sendJson(payload);
+      }
+      if (meta?.kind === "ws" && meta.transport && !meta.transport.closed) {
+        return meta.transport.sendJson(payload);
+      }
+      return false;
+    };
+
+    if (msg.type === "ping") {
+      if (via === "p2p" && peer && meta && peer.isOpen()) {
+        if (meta.p2pPeer && meta.p2pPeer !== peer) {
+          try {
+            meta.p2pPeer.close("superseded");
+          } catch {}
+        }
+        meta.p2pPeer = peer;
+        meta.p2pRouteKind = peer.routeKind || "p2p";
+        meta.activeTransport = "p2p";
+      }
+      reply({
+        type: "pong",
+        ts: msg.ts ?? null,
+        serverTime: Date.now(),
+        transport: via,
+        ...(via === "p2p" && peer ? { routeKind: peer.routeKind, pair: peer.getPairSummary() } : {}),
+      });
+      return;
+    }
+
+    if (msg.type === "subscribe" && meta) {
+      const nextSub = applyClientSubscription(meta, msg);
+      reply({
+        type: "subscribed",
+        ...nextSub,
+        transport: meta.activeTransport || via,
+        time: new Date().toISOString(),
+      });
+      return;
+    }
+
+    if (msg.type === "unsubscribe" && meta) {
+      const nextSub = applyClientSubscription(meta, { sessionId: "", terminalId: "", workspaceCwd: "" });
+      reply({
+        type: "subscribed",
+        ...nextSub,
+        transport: meta.activeTransport || via,
+        time: new Date().toISOString(),
+      });
+      return;
+    }
+
+    if (msg.type === "rpc") {
+      const reqId = msg.reqId ?? null;
+      const method = String(msg.method || "").trim();
+      void executeLiveRpc(method, msg.params).then((rpcRes) => {
+        reply({
+          type: "rpc_res",
+          reqId,
+          status: rpcRes.status,
+          ok: rpcRes.ok,
+          data: rpcRes.data,
+        });
+      });
+    }
+  }
+
+  function createBoundWebRtcPeer({ meta = null, clientId = "", secretKey = String(config.state.secretKey || "") }) {
+    const resolvedClientId = meta?.id || normalizeLiveClientId(clientId);
+    const peer = webrtcMgr.createPeer({
+      clientId: resolvedClientId,
+      replaceExisting: true,
+      onLocalCandidate: ({ peerId, candidate }) => {
+        if (meta?.kind === "ws" && meta.transport && !meta.transport.closed) {
+          meta.transport.sendJson({ type: "webrtc_ice", peerId, candidate });
+        }
+      },
+      onRouteChange: (pair) => {
+        if (!meta || meta.p2pPeer !== peer) return;
+        meta.p2pRouteKind = pair?.routeKind || "p2p";
+        if (peer.isOpen()) {
+          peer.sendJson({ type: "p2p_route", routeKind: meta.p2pRouteKind, pair });
+        }
+      },
+      onMessage: ({ data, isBinary }) => {
+        if (isBinary) return;
+        let msg;
+        try {
+          msg = JSON.parse(String(data || ""));
+        } catch {
+          return;
+        }
+        handleLiveProtocolMessage(meta, msg, { via: "p2p", peer });
+      },
+      onClose: (reason) => {
+        if (meta && meta.p2pPeer === peer) {
+          detachP2pFromMeta(meta, { closePeer: false, reason: reason || "p2p_closed", notifyWs: true });
+        }
+      },
+    });
+    peer._secretKey = secretKey;
+    return peer;
   }
 
   function broadcastLiveEvent(event) {
@@ -2283,6 +2571,94 @@ export function createUiRouter({
       return true;
     }
 
+    if (req.method === "POST" && pathname === "/api/ui/webrtc/signal") {
+      if (!checkSameOriginRequest(req)) {
+        sendJson(res, 403, { ok: false, error: "Invalid origin" }, SECURITY_HEADERS);
+        return true;
+      }
+      let body;
+      try {
+        body = await readJsonBody(req, 128 * 1024);
+      } catch {
+        sendJson(res, 400, { ok: false, error: "Invalid signaling payload" }, SECURITY_HEADERS);
+        return true;
+      }
+      const action = String(body.action || "offer").trim().toLowerCase();
+      const rawClientId = String(body.clientId || "").trim();
+      const linkedMeta = rawClientId ? wsClientsById.get(rawClientId) || sseClientsById.get(rawClientId) || null : null;
+
+      if (action === "offer") {
+        const sdp = String(body.sdp || "");
+        if (!sdp.trim()) {
+          sendJson(res, 400, { ok: false, error: "Missing SDP offer" }, SECURITY_HEADERS);
+          return true;
+        }
+        let peer;
+        try {
+          peer = createBoundWebRtcPeer({
+            meta: linkedMeta,
+            clientId: linkedMeta?.id || rawClientId,
+            secretKey: String(config.state.secretKey || ""),
+          });
+          const ans = await peer.acceptOffer(sdp);
+          sendJson(
+            res,
+            200,
+            {
+              ok: true,
+              peerId: ans.peerId,
+              clientId: peer.clientId,
+              sdp: ans.sdp,
+              candidates: ans.candidates,
+              iceServers: browserIceServers,
+            },
+            { ...SECURITY_HEADERS, "Cache-Control": "no-store" }
+          );
+        } catch (err) {
+          if (peer) {
+            try {
+              peer.close("offer_failed");
+            } catch {}
+          }
+          const code = Number(err?.statusCode) === 429 ? 429 : 400;
+          sendJson(res, code, { ok: false, error: err?.message || "Failed to negotiate WebRTC offer" }, SECURITY_HEADERS);
+        }
+        return true;
+      }
+
+      if (action === "candidate") {
+        const peerId = String(body.peerId || "").trim();
+        const candidate = String(body.candidate || "").trim();
+        const peer = webrtcMgr.getPeer(peerId);
+        if (!peer || (rawClientId && peer.clientId !== rawClientId)) {
+          sendJson(res, 404, { ok: false, error: "WebRTC peer not found" }, SECURITY_HEADERS);
+          return true;
+        }
+        if (candidate) {
+          peer.addRemoteCandidate(candidate);
+        }
+        sendJson(res, 200, { ok: true }, { ...SECURITY_HEADERS, "Cache-Control": "no-store" });
+        return true;
+      }
+
+      if (action === "close") {
+        const peerId = String(body.peerId || "").trim();
+        const peer = webrtcMgr.getPeer(peerId);
+        if (peer && (!rawClientId || peer.clientId === rawClientId)) {
+          if (linkedMeta && linkedMeta.p2pPeer === peer) {
+            detachP2pFromMeta(linkedMeta, { closePeer: true, reason: "client_signal_close", notifyWs: false });
+          } else {
+            peer.close("client_signal_close");
+          }
+        }
+        sendJson(res, 200, { ok: true }, { ...SECURITY_HEADERS, "Cache-Control": "no-store" });
+        return true;
+      }
+
+      sendJson(res, 400, { ok: false, error: "Unsupported signaling action" }, SECURITY_HEADERS);
+      return true;
+    }
+
     if (req.method === "POST" && pathname === "/api/ui/stream/subscribe") {
       let body;
       try {
@@ -2373,27 +2749,73 @@ export function createUiRouter({
           return;
         }
         if (!msg || typeof msg !== "object") return;
-        if (msg.type === "ping") {
-          ws.sendJson({ type: "pong", ts: msg.ts ?? null, serverTime: Date.now() });
+        if (msg.type === "webrtc_offer") {
+          const sdp = String(msg.sdp || "");
+          const attemptId = String(msg.attemptId || "");
+          if (!sdp.trim()) return;
+          let peer = null;
+          try {
+            peer = createBoundWebRtcPeer({
+              meta,
+              clientId: meta.id,
+              secretKey: meta.secretKey,
+            });
+          } catch (err) {
+            ws.sendJson({
+              type: "webrtc_error",
+              attemptId,
+              error: err?.message || "WebRTC limit reached",
+            });
+            return;
+          }
+          void peer
+            .acceptOffer(sdp)
+            .then((ans) => {
+              if (ws.closed) {
+                peer.close("ws_closed_during_offer");
+                return;
+              }
+              ws.sendJson({
+                type: "webrtc_answer",
+                peerId: ans.peerId,
+                attemptId,
+                sdp: ans.sdp,
+                iceServers: browserIceServers,
+              });
+            })
+            .catch((err) => {
+              peer.close("offer_failed");
+              if (!ws.closed) {
+                ws.sendJson({
+                  type: "webrtc_error",
+                  attemptId,
+                  error: err?.message || "Invalid SDP offer",
+                });
+              }
+            });
           return;
         }
-        if (msg.type === "subscribe") {
-          const nextSub = applyClientSubscription(meta, msg);
-          ws.sendJson({
-            type: "subscribed",
-            ...nextSub,
-            time: new Date().toISOString(),
-          });
+        if (msg.type === "webrtc_ice") {
+          const peerId = String(msg.peerId || "").trim();
+          const peer = peerId ? webrtcMgr.getPeer(peerId) : null;
+          if (peer && peer.clientId === meta.id && msg.candidate) {
+            peer.addRemoteCandidate(String(msg.candidate));
+          }
           return;
         }
-        if (msg.type === "unsubscribe") {
-          const nextSub = applyClientSubscription(meta, { sessionId: "", terminalId: "", workspaceCwd: "" });
-          ws.sendJson({
-            type: "subscribed",
-            ...nextSub,
-            time: new Date().toISOString(),
-          });
+        if (msg.type === "webrtc_close") {
+          const peerId = String(msg.peerId || "").trim();
+          const peer = peerId ? webrtcMgr.getPeer(peerId) : meta.p2pPeer;
+          if (peer && peer.clientId === meta.id) {
+            if (meta.p2pPeer === peer) {
+              detachP2pFromMeta(meta, { closePeer: true, reason: "client_ws_close", notifyWs: false });
+            } else {
+              peer.close("client_ws_close");
+            }
+          }
+          return;
         }
+        handleLiveProtocolMessage(meta, msg, { via: "ws" });
       },
       onClose() {
         cleanupLiveClient(meta);
@@ -2403,10 +2825,15 @@ export function createUiRouter({
 
     meta.transport = ws;
     wsClients.set(ws, meta);
+    wsClientsById.set(clientId, meta);
     ws.sendJson({
       type: "connected",
       transport: "ws",
       clientId,
+      webrtc: {
+        enabled: true,
+        iceServers: browserIceServers,
+      },
       ...(subscribedSessionId ? { sessionId: subscribedSessionId } : {}),
       ...(subscribedTerminalId ? { terminalId: subscribedTerminalId } : {}),
       ...(subscribedWorkspaceCwd ? { workspaceCwd: subscribedWorkspaceCwd } : {}),
@@ -2424,12 +2851,14 @@ export function createUiRouter({
     sessionStream.close();
     shellMgr.closeAll();
     sessionCtl.close();
+    webrtcMgr.closeAll("server_shutdown");
     for (const [ws] of Array.from(wsClients.entries())) {
       try {
         ws.close(1001, "server_shutdown");
       } catch {}
     }
     wsClients.clear();
+    wsClientsById.clear();
     for (const [res] of Array.from(sseClients.entries())) {
       try {
         res.end();
@@ -2445,7 +2874,13 @@ export function createUiRouter({
     close,
     sessionCtl,
     shellMgr,
+    webrtcMgr,
     getAssetVersion: () => staticAssets.getVersion(),
-    getLiveClientCounts: () => ({ ws: wsClients.size, sse: sseClients.size }),
+    getLiveClientCounts: () => ({
+      ws: wsClients.size,
+      sse: sseClients.size,
+      webrtc: webrtcMgr.getActiveCount(),
+      webrtcOpen: webrtcMgr.getOpenCount(),
+    }),
   };
 }
