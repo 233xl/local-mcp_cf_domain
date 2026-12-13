@@ -8,6 +8,15 @@ import {
   UPLOAD_CONCURRENCY,
 } from "/assets/composer-attachments.js";
 import {
+  createMobileHistoryController,
+  evaluateSwipeDirectionLock,
+  IOS_EDGE_GUARD_PX,
+  isPointInIosEdgeHotZone,
+  isSwipeBlockedTarget,
+  resolveSwipeTransitionMode,
+  shouldCommitSwipe,
+} from "/assets/mobile-nav-helpers.js";
+import {
   formatQuotaResetLocalized,
   getUiCopy,
   isPlaceholderModelName,
@@ -605,6 +614,7 @@ const state = {
   hiddenSessionIds: loadHiddenSessionSet(),
   selectedId: "",
   pendingRoute: null,
+  enteredDetailFromList: false,
   mobileDetailOpen: false,
   tabletDrawerOpen: false,
   pcSidebarCollapsed: false,
@@ -705,6 +715,7 @@ const state = {
   envSecretVisible: false,
   envSecretSaving: false,
   envSecretDetected: null,
+  lightboxImage: null,
   updateStatus: null,
   modelsLoading: false,
   uiUpdatePending: false,
@@ -1858,12 +1869,15 @@ function buildChatBasePath() {
 
 function canonicalizeChatBaseUrl() {
   const targetBase = buildChatBasePath();
-  if (!state.deviceId || parseRouteFromPathname(window.location.pathname)) return;
-  if (window.location.pathname === targetBase) return;
+  if (parseRouteFromPathname(window.location.pathname)) return;
+  const curState = window.history.state;
+  const needsStateInit = !curState || typeof curState !== "object" || (!curState.lmcpList && !curState.lmcpDetail);
+  const needsPathFix = Boolean(state.deviceId && window.location.pathname !== targetBase);
+  if (!needsStateInit && !needsPathFix) return;
   try {
-    const curState = window.history.state;
-    const nextState = curState && typeof curState === "object" ? curState : { lmcpList: true };
-    window.history.replaceState(nextState, "", targetBase + window.location.search);
+    const nextState = curState && typeof curState === "object" && (curState.lmcpList || curState.lmcpDetail) ? curState : { lmcpList: true };
+    const nextPath = state.deviceId ? targetBase : window.location.pathname;
+    window.history.replaceState(nextState, "", nextPath + window.location.search);
   } catch {}
 }
 
@@ -1909,18 +1923,355 @@ function buildSessionUrl(session) {
 function syncSessionUrl(session, { replace = false } = {}) {
   if (!session) return;
   const targetPath = buildSessionUrl(session);
-  if (window.location.pathname === targetPath) return;
-  try {
-    const curState = window.history.state;
-    const fromList = Boolean(curState?.lmcpList) && !replace;
-    const fn = replace ? window.history.replaceState : window.history.pushState;
-    const nextState = {
-      lmcpDetail: session.id,
-      lmcpFromList: replace ? Boolean(curState?.lmcpFromList) : fromList,
-    };
-    fn.call(window.history, nextState, "", targetPath);
-  } catch {}
+  if (!replace) {
+    if (window.history.state?.lmcpList || (isPhoneViewport() && !state.enteredDetailFromList)) {
+      state.enteredDetailFromList = true;
+    }
+  } else if (window.history.state?.lmcpFromList) {
+    state.enteredDetailFromList = true;
+  }
+  mobileHistory.scheduleSync({
+    routeOp: {
+      type: "navigate",
+      sessionId: session.id,
+      url: targetPath,
+      replace,
+    },
+  });
 }
+
+function isMobileOrTabletLayerViewport() {
+  return isPhoneViewport() || isTabletViewport() || isDrawerRightViewport();
+}
+
+function hasAnyOpenModal() {
+  return Boolean(
+    state.showCreateModal ||
+      state.showProjectModal ||
+      state.showPermsModal ||
+      state.showQuotaModal ||
+      state.showEnvSecretModal ||
+      state.filesDeleteModal ||
+      state.lightboxImage
+  );
+}
+
+function hasAnyOpenMenu() {
+  return Boolean(state.mobileTopMenuOpen || state.rttPopoverOpen || state.ringPopoverOpen || state.openCombo);
+}
+
+function closeAllTransientMenus({ patch = true } = {}) {
+  let changed = false;
+  if (state.openCombo) {
+    changed = true;
+    if (patch) dismissOpenComboInPlace({ skipHistorySync: true });
+    else {
+      state.openCombo = "";
+      state.openComboFromPlus = false;
+      state.comboQuery = "";
+    }
+  }
+  if (state.ringPopoverOpen) {
+    changed = true;
+    state.ringPopoverOpen = false;
+    state.ringPopoverPinned = false;
+    if (patch) patchRingWrapOnly({ skipHistorySync: true });
+  }
+  if (state.mobileTopMenuOpen) {
+    changed = true;
+    state.mobileTopMenuOpen = false;
+    if (patch) {
+      const menuEl = document.querySelector(".topbar-more-popover");
+      if (menuEl) menuEl.remove();
+      const menuBtn = document.querySelector('[data-action="toggle-topbar-menu"]');
+      if (menuBtn) {
+        menuBtn.classList.remove("is-open");
+        menuBtn.setAttribute("aria-expanded", "false");
+      }
+    }
+  }
+  if (state.rttPopoverOpen) {
+    changed = true;
+    state.rttPopoverOpen = false;
+    state.rttPopoverOrigin = "";
+    if (patch) {
+      for (const pop of document.querySelectorAll("#rtt-popover")) pop.remove();
+    }
+  }
+  return changed;
+}
+
+function closeActiveModal({ patch = true } = {}) {
+  if (state.filesDeleteModal?.deleting) return false;
+  if (!hasAnyOpenModal()) return false;
+  state.showCreateModal = false;
+  state.showProjectModal = false;
+  state.showPermsModal = false;
+  state.showQuotaModal = false;
+  state.filesDeleteModal = null;
+  state.lightboxImage = null;
+  closeEnvSecretModalState();
+  if (patch) render({ skipHistorySync: true });
+  return true;
+}
+
+function closeActiveDrawer({ patch = true } = {}) {
+  let changed = false;
+  if (state.tabletDrawerOpen) {
+    state.tabletDrawerOpen = false;
+    changed = true;
+  }
+  if (state.rightPanelOpen && isDrawerRightViewport()) {
+    persistActiveRightWorkspaceState();
+    state.rightPanelOpen = false;
+    localStorage.setItem("lmcp_ui_right_open", "0");
+    changed = true;
+  }
+  if (changed && patch) {
+    patchDrawerClassesOnly({ skipHistorySync: true });
+  }
+  return changed;
+}
+
+function getActiveReturnSession() {
+  const sid = String(state.selectedId || "").trim();
+  if (!sid || state.hiddenSessionIds.has(sid)) return null;
+  if (state.activeDetail && state.activeDetail.id === sid) return state.activeDetail;
+  return state.sessions.find((s) => s.id === sid) || null;
+}
+
+function renderMobileActiveReturnBarMarkup() {
+  const activeSess = getActiveReturnSession();
+  if (!activeSess) return "";
+  const wb = wbCopy();
+  const label = wb.resumeActiveChat || "Resume active chat";
+  const title = activeSess.title || UI_COPY.session.untitled;
+  const stClass = `status-${esc(activeSess.status || "ready")}`;
+  return `
+    <button
+      type="button"
+      id="mobile-active-return-bar"
+      class="mobile-active-return-bar"
+      data-action="resume-active-session"
+      aria-label="${esc(label)}: ${esc(title)}"
+    >
+      <span class="status-pill ${stClass}" aria-hidden="true"><span class="status-dot"></span></span>
+      <span class="mobile-active-return-label">${esc(label)}</span>
+      <span class="mobile-active-return-title">${esc(title)}</span>
+      <span class="mobile-active-return-arrow" aria-hidden="true">${ICONS.chevronRight}</span>
+    </button>
+  `;
+}
+
+function patchMobileActiveReturnSlot() {
+  const slot = document.getElementById("mobile-active-return-slot");
+  if (slot) {
+    slot.innerHTML = renderMobileActiveReturnBarMarkup();
+  }
+}
+
+function patchDrawerClassesOnly({ skipHistorySync = false } = {}) {
+  const shell = document.getElementById("cockpit-shell") || document.querySelector(".cockpit-shell");
+  const bodyEl = document.getElementById("cockpit-body") || document.querySelector(".cockpit-body");
+  if (!shell || !bodyEl) {
+    render({ skipHistorySync });
+    return;
+  }
+  shell.classList.toggle("is-mobile-detail", Boolean(state.mobileDetailOpen));
+  shell.classList.toggle("tablet-drawer-open", Boolean(state.tabletDrawerOpen));
+  bodyEl.classList.toggle("mobile-detail-open", Boolean(state.mobileDetailOpen));
+  bodyEl.classList.toggle("tablet-drawer-open", Boolean(state.tabletDrawerOpen));
+  bodyEl.classList.toggle("right-panel-open", Boolean(state.rightPanelOpen));
+  const backdrop = bodyEl.querySelector(".drawer-backdrop");
+  if (backdrop) {
+    backdrop.style.removeProperty("--drawer-backdrop-alpha");
+  }
+  const rightPane = document.getElementById("right-pane-region");
+  if (rightPane) {
+    if (state.rightPanelOpen && !rightPane.firstElementChild) {
+      patchRightPane();
+    }
+    rightPane.setAttribute("aria-hidden", state.rightPanelOpen ? "false" : "true");
+  }
+  const wsBtn = document.querySelector('.detail-header-actions [data-action="toggle-right-panel"]');
+  if (wsBtn) {
+    wsBtn.classList.toggle("btn-gold", Boolean(state.rightPanelOpen));
+    const wsLabel = state.rightPanelOpen ? wbCopy().toolsClose || "Close" : wbCopy().toolsBtn || "Workspace";
+    wsBtn.title = wsLabel;
+    wsBtn.setAttribute("aria-label", wsLabel);
+  }
+  applyEffectivePaneWidths();
+  if (!skipHistorySync) {
+    mobileHistory.scheduleSync();
+  }
+}
+
+function patchMasterDetailClassesOnly({ skipHistorySync = false } = {}) {
+  const shell = document.getElementById("cockpit-shell") || document.querySelector(".cockpit-shell");
+  const bodyEl = document.getElementById("cockpit-body") || document.querySelector(".cockpit-body");
+  if (!shell || !bodyEl) {
+    render({ skipHistorySync });
+    return;
+  }
+  shell.classList.toggle("is-mobile-detail", Boolean(state.mobileDetailOpen));
+  shell.classList.toggle("tablet-drawer-open", Boolean(state.tabletDrawerOpen));
+  bodyEl.classList.toggle("mobile-detail-open", Boolean(state.mobileDetailOpen));
+  bodyEl.classList.toggle("tablet-drawer-open", Boolean(state.tabletDrawerOpen));
+  bodyEl.classList.toggle("right-panel-open", Boolean(state.rightPanelOpen));
+  patchMobileActiveReturnSlot();
+  if (!state.mobileDetailOpen) {
+    const listEl = document.getElementById("session-list-region");
+    if (listEl && state.sessionListScrollTop > 0) {
+      listEl.scrollTop = state.sessionListScrollTop;
+    }
+  }
+  if (!skipHistorySync) {
+    mobileHistory.scheduleSync();
+  }
+}
+
+function enterBackToListState({ useRender = true } = {}) {
+  state.mobileDetailOpen = false;
+  state.loadingDetailFor = "";
+  state.showDetailSkeleton = "";
+  clearTimeout(detailSkeletonTimer);
+  if (detailAbort) {
+    try { detailAbort.abort(); } catch {}
+  }
+  const fromList = Boolean(state.enteredDetailFromList || window.history.state?.lmcpFromList);
+  state.enteredDetailFromList = false;
+  mobileHistory.scheduleSync({
+    routeOp: {
+      type: "back-to-list",
+      basePath: buildChatBasePath(),
+      fromList,
+    },
+  });
+  if (useRender) {
+    render({ skipHistorySync: true });
+    const listEl = document.getElementById("session-list-region");
+    if (listEl && state.sessionListScrollTop > 0) {
+      listEl.scrollTop = state.sessionListScrollTop;
+    }
+  } else {
+    patchMasterDetailClassesOnly({ skipHistorySync: true });
+  }
+}
+
+function resumeActiveSession({ usePatchMasterDetail = false } = {}) {
+  const activeSess = getActiveReturnSession();
+  if (!activeSess) return false;
+  const listEl = document.getElementById("session-list-region");
+  if (listEl && !state.mobileDetailOpen) {
+    state.sessionListScrollTop = listEl.scrollTop || 0;
+  }
+  state.tabletDrawerOpen = false;
+  closeAllTransientMenus({ patch: false });
+  state.mobileDetailOpen = true;
+  state.enteredDetailFromList = true;
+  if (!state.activeDetail || state.activeDetail.id !== activeSess.id) {
+    const cached = getDetailCache(activeSess.id);
+    state.activeDetail = cached?.session || { ...activeSess, timeline: [] };
+  }
+  const savedAnchor = getSessionReadingAnchor(activeSess.id);
+  state.stickyBottom = savedAnchor ? savedAnchor.stickyBottom !== false : true;
+  syncSessionUrl(state.activeDetail, { replace: false });
+  const detailPane = document.getElementById("detail-pane-region");
+  if (usePatchMasterDetail && detailPane && detailPane.querySelector("#detail-header-region")) {
+    patchMasterDetailClassesOnly({ skipHistorySync: true });
+  } else {
+    patchDetailPaneOnly({ skipHistorySync: true });
+  }
+  if (state.authenticated && sseSubscribedSessionId !== activeSess.id) {
+    startSse();
+  }
+  void fetchSessionDetail(activeSess.id, { silent: true }).then((res) => {
+    if (res && !res.unchanged && !res.aborted && state.selectedId === activeSess.id) {
+      patchLiveRegions({ timelineChanged: true });
+    }
+  });
+  if (state.rightPanelOpen) {
+    void syncRightPanelForSession();
+  }
+  return true;
+}
+
+const mobileHistory = createMobileHistoryController({
+  getHref: () => `${window.location.pathname}${window.location.search}`,
+  getDetailHref: () => (state.activeDetail ? buildSessionUrl(state.activeDetail) : ""),
+  getPathname: () => window.location.pathname,
+  getSnapshot: () => ({
+    mobileOrTablet: isMobileOrTabletLayerViewport(),
+    phoneViewport: isPhoneViewport(),
+    tabletViewport: isTabletViewport(),
+    rightDrawerViewport: isDrawerRightViewport(),
+    isPhoneDetail: isPhoneViewport() && Boolean(state.mobileDetailOpen),
+    mobileDetailOpen: Boolean(state.mobileDetailOpen),
+    rightPanelOpen: Boolean(state.rightPanelOpen),
+    tabletDrawerOpen: Boolean(state.tabletDrawerOpen),
+    hasModal: hasAnyOpenModal(),
+    modalLocked: Boolean(state.filesDeleteModal?.deleting),
+    hasMenu: hasAnyOpenMenu(),
+  }),
+  getBaseState: () => {
+    if (state.activeDetail && (!isPhoneViewport() || state.mobileDetailOpen)) {
+      return {
+        lmcpDetail: state.activeDetail.id,
+        lmcpFromList: Boolean(state.enteredDetailFromList),
+      };
+    }
+    return { lmcpList: true };
+  },
+  onCloseMenu: () => closeAllTransientMenus({ patch: true }),
+  onCloseModal: () => closeActiveModal({ patch: true }),
+  onCloseDrawer: () => closeActiveDrawer({ patch: true }),
+  onRestoreDrawer: (layer) => {
+    if (layer === "right-panel" && isDrawerRightViewport()) {
+      state.rightPanelOpen = true;
+      localStorage.setItem("lmcp_ui_right_open", "1");
+      if (isTabletViewport()) state.tabletDrawerOpen = false;
+      patchDrawerClassesOnly({ skipHistorySync: true });
+      void syncRightPanelForSession();
+      return true;
+    }
+    if (layer === "tablet-drawer" && isTabletViewport()) {
+      state.tabletDrawerOpen = true;
+      state.rightPanelOpen = false;
+      patchDrawerClassesOnly({ skipHistorySync: true });
+      return true;
+    }
+    return false;
+  },
+  onRouteBackToList: () => {
+    state.mobileDetailOpen = false;
+    state.enteredDetailFromList = false;
+    render({ skipHistorySync: true });
+    const listEl = document.getElementById("session-list-region");
+    if (listEl && state.sessionListScrollTop > 0) {
+      listEl.scrollTop = state.sessionListScrollTop;
+    }
+  },
+  onRouteToSession: async (evState, { allowSameSelected = false } = {}) => {
+    const parsed = parseRouteFromPathname(window.location.pathname);
+    if (!parsed) return false;
+    const matched = matchSessionForRoute(parsed, state.sessions);
+    if (!matched) return false;
+    if (!allowSameSelected && matched.id === state.selectedId) return false;
+    captureAndPersistActiveTimelineAnchor();
+    persistActiveRightWorkspaceState();
+    const savedAnchor = getSessionReadingAnchor(matched.id);
+    state.selectedId = matched.id;
+    state.stickyBottom = savedAnchor ? savedAnchor.stickyBottom !== false : true;
+    state.mobileDetailOpen = true;
+    state.enteredDetailFromList = Boolean(evState?.lmcpFromList);
+    state.activeDetail = getDetailCache(matched.id)?.session || { ...matched, timeline: [] };
+    render({ skipHistorySync: true });
+    await fetchSessionDetail(matched.id, { silent: Boolean(state.activeDetail?.timeline?.length) });
+    render({ skipHistorySync: true });
+    if (state.rightPanelOpen) void syncRightPanelForSession();
+    return true;
+  },
+});
 
 function matchSessionForRoute(route, sessions) {
   if (!route || !Array.isArray(sessions) || sessions.length === 0) return null;
@@ -2281,30 +2632,9 @@ function bindMobileViewportEngine() {
     { passive: false }
   );
 
-  // Sync browser Back / Forward with deep-link session routes
-  window.addEventListener("popstate", async (ev) => {
-    const parsed = parseRouteFromPathname(window.location.pathname);
-    if (parsed) {
-      const matched = matchSessionForRoute(parsed, state.sessions);
-      if (matched && matched.id !== state.selectedId) {
-        captureAndPersistActiveTimelineAnchor();
-        persistActiveRightWorkspaceState();
-        const savedAnchor = getSessionReadingAnchor(matched.id);
-        state.selectedId = matched.id;
-        state.stickyBottom = savedAnchor ? savedAnchor.stickyBottom !== false : true;
-        state.mobileDetailOpen = true;
-        state.activeDetail = { ...matched, timeline: [] };
-        render();
-        await fetchSessionDetail(matched.id);
-        render();
-        if (state.rightPanelOpen) void syncRightPanelForSession();
-        return;
-      }
-    }
-    if (isPhoneViewport() && state.mobileDetailOpen && !ev.state?.lmcpDetail) {
-      state.mobileDetailOpen = false;
-      render();
-    }
+  // Sync browser Back / Forward and layered mobile/tablet overlay stack
+  window.addEventListener("popstate", (ev) => {
+    void mobileHistory.handlePopstate(ev);
   });
 
   mqPhone.addEventListener("change", () => {
@@ -2324,11 +2654,348 @@ function bindMobileViewportEngine() {
   });
 }
 
+let swipeGestureBound = false;
+
+function bindMobileSwipeGestureEngine() {
+  if (swipeGestureBound) return;
+  swipeGestureBound = true;
+
+  let activeGesture = null;
+  let settleTimer = null;
+  let settleTransitionClean = null;
+
+  const finalizeSettle = () => {
+    if (settleTimer) {
+      clearTimeout(settleTimer);
+      settleTimer = null;
+    }
+    if (typeof settleTransitionClean === "function") {
+      const fn = settleTransitionClean;
+      settleTransitionClean = null;
+      fn();
+    }
+    const shell = document.getElementById("cockpit-shell");
+    const bodyEl = document.getElementById("cockpit-body");
+    const detailPane = document.getElementById("detail-pane-region");
+    const rightPane = document.getElementById("right-pane-region");
+    const sessionPane = document.querySelector(".session-pane");
+    const backdrop = bodyEl?.querySelector(".drawer-backdrop");
+    shell?.classList.remove("is-swiping-master-detail");
+    bodyEl?.classList.remove("is-swiping-master-detail", "is-swiping-drawer");
+    if (backdrop) backdrop.style.removeProperty("--drawer-backdrop-alpha");
+    for (const el of [detailPane, rightPane, sessionPane]) {
+      if (!el) continue;
+      el.classList.remove("is-gesture-dragging", "is-gesture-settling");
+      el.style.removeProperty("transform");
+    }
+  };
+
+  document.addEventListener(
+    "touchstart",
+    (e) => {
+      if (e.touches.length !== 1) {
+        if (activeGesture) {
+          activeGesture = null;
+          finalizeSettle();
+        }
+        return;
+      }
+      if (!isMobileOrTabletLayerViewport()) return;
+      if (hasAnyOpenModal() || hasAnyOpenMenu()) return;
+      if (state.editingSessionId) return;
+
+      const touch = e.touches[0];
+      const startX = Number(touch.clientX);
+      const startY = Number(touch.clientY);
+      const vw = window.innerWidth || document.documentElement.clientWidth || 390;
+      if (isPointInIosEdgeHotZone(startX, vw, IOS_EDGE_GUARD_PX)) return;
+
+      const shell = document.getElementById("cockpit-shell");
+      if (isSwipeBlockedTarget(e.target, { rootEl: shell })) return;
+
+      if (settleTimer || settleTransitionClean) {
+        finalizeSettle();
+      }
+
+      const now = nowPerfMs();
+      activeGesture = {
+        startX,
+        startY,
+        startTime: now,
+        lock: "pending",
+        mode: "",
+        lockDx: 0,
+        paneWidth: vw,
+        samples: [{ x: startX, t: now }],
+      };
+    },
+    { passive: true }
+  );
+
+  document.addEventListener(
+    "touchmove",
+    (e) => {
+      if (!activeGesture) return;
+      if (e.touches.length !== 1) {
+        activeGesture = null;
+        finalizeSettle();
+        return;
+      }
+      const touch = e.touches[0];
+      const curX = Number(touch.clientX);
+      const curY = Number(touch.clientY);
+      const dx = curX - activeGesture.startX;
+      const dy = curY - activeGesture.startY;
+      const now = nowPerfMs();
+
+      if (activeGesture.lock === "pending") {
+        const dir = evaluateSwipeDirectionLock(dx, dy);
+        if (dir === "pending") return;
+        if (dir === "rejected") {
+          activeGesture = null;
+          return;
+        }
+        const mode = resolveSwipeTransitionMode({
+          direction: dir,
+          isPhone: isPhoneViewport(),
+          isTablet: isTabletViewport(),
+          isNarrowDrawer: mqNarrow.matches,
+          mobileDetailOpen: Boolean(state.mobileDetailOpen),
+          rightPanelOpen: Boolean(state.rightPanelOpen),
+          tabletDrawerOpen: Boolean(state.tabletDrawerOpen),
+          hasActiveSession: Boolean(getActiveReturnSession()),
+        });
+        if (!mode) {
+          activeGesture = null;
+          return;
+        }
+
+        const shell = document.getElementById("cockpit-shell");
+        const bodyEl = document.getElementById("cockpit-body");
+        const detailPane = document.getElementById("detail-pane-region");
+        const rightPane = document.getElementById("right-pane-region");
+        const sessionPane = document.querySelector(".session-pane");
+        const vw = window.innerWidth || document.documentElement.clientWidth || 390;
+
+        if (mode === "open-right" || mode === "close-right") {
+          if (!rightPane) {
+            activeGesture = null;
+            return;
+          }
+          if (mode === "open-right" && !rightPane.firstElementChild) {
+            patchRightPane();
+          }
+          const rw = rightPane.getBoundingClientRect().width;
+          activeGesture.paneWidth = rw > 20 ? rw : vw;
+          rightPane.classList.add("is-gesture-dragging");
+          if (!isPhoneViewport()) bodyEl?.classList.add("is-swiping-drawer");
+        } else if (mode === "open-left" || mode === "close-left") {
+          if (!sessionPane) {
+            activeGesture = null;
+            return;
+          }
+          const lw = sessionPane.getBoundingClientRect().width;
+          activeGesture.paneWidth = lw > 20 ? lw : Math.min(360, Math.round(vw * 0.84));
+          sessionPane.classList.add("is-gesture-dragging");
+          bodyEl?.classList.add("is-swiping-drawer");
+        } else {
+          if (!shell || !bodyEl || !detailPane) {
+            activeGesture = null;
+            return;
+          }
+          if (mode === "open-detail" && !detailPane.querySelector("#detail-header-region")) {
+            const activeSess = getActiveReturnSession();
+            if (activeSess && (!state.activeDetail || state.activeDetail.id !== activeSess.id)) {
+              state.activeDetail = getDetailCache(activeSess.id)?.session || { ...activeSess, timeline: [] };
+            }
+            patchDetailPaneOnly({ skipHistorySync: true });
+          }
+          patchMobileActiveReturnSlot();
+          hideTitleTooltip();
+          activeGesture.paneWidth = vw;
+          shell.classList.add("is-swiping-master-detail");
+          bodyEl.classList.add("is-swiping-master-detail");
+          detailPane.classList.add("is-gesture-dragging");
+        }
+
+        activeGesture.lock = "horizontal";
+        activeGesture.mode = mode;
+        activeGesture.lockDx = dx;
+      }
+
+      if (activeGesture.lock !== "horizontal") return;
+      if (e.cancelable) e.preventDefault();
+
+      activeGesture.samples.push({ x: curX, t: now });
+      while (activeGesture.samples.length > 2 && now - activeGesture.samples[0].t > 120) {
+        activeGesture.samples.shift();
+      }
+
+      const netDx = dx - activeGesture.lockDx;
+      const w = activeGesture.paneWidth;
+      const bodyEl = document.getElementById("cockpit-body");
+      const detailPane = document.getElementById("detail-pane-region");
+      const rightPane = document.getElementById("right-pane-region");
+      const sessionPane = document.querySelector(".session-pane");
+      const backdrop = bodyEl?.querySelector(".drawer-backdrop");
+
+      if (activeGesture.mode === "close-right" && rightPane) {
+        const tx = Math.max(0, Math.min(w, netDx));
+        rightPane.style.transform = `translate3d(${Math.round(tx)}px, 0, 0)`;
+        if (backdrop && !isPhoneViewport()) {
+          backdrop.style.setProperty("--drawer-backdrop-alpha", String(Math.max(0, 1 - tx / Math.max(1, w))));
+        }
+      } else if (activeGesture.mode === "open-right" && rightPane) {
+        const dist = Math.max(0, Math.min(w, -netDx));
+        const tx = Math.max(0, w - dist);
+        rightPane.style.transform = `translate3d(${Math.round(tx)}px, 0, 0)`;
+        if (backdrop && !isPhoneViewport()) {
+          backdrop.style.setProperty("--drawer-backdrop-alpha", String(Math.min(1, dist / Math.max(1, w))));
+        }
+      } else if (activeGesture.mode === "close-left" && sessionPane) {
+        const dist = Math.max(0, Math.min(w, -netDx));
+        sessionPane.style.transform = `translate3d(${Math.round(-dist)}px, 0, 0)`;
+        if (backdrop) {
+          backdrop.style.setProperty("--drawer-backdrop-alpha", String(Math.max(0, 1 - dist / Math.max(1, w))));
+        }
+      } else if (activeGesture.mode === "open-left" && sessionPane) {
+        const dist = Math.max(0, Math.min(w, netDx));
+        const tx = Math.min(0, -w + dist);
+        sessionPane.style.transform = `translate3d(${Math.round(tx)}px, 0, 0)`;
+        if (backdrop) {
+          backdrop.style.setProperty("--drawer-backdrop-alpha", String(Math.min(1, dist / Math.max(1, w))));
+        }
+      } else if (activeGesture.mode === "close-detail" && detailPane) {
+        const tx = Math.max(0, Math.min(w, netDx));
+        detailPane.style.transform = `translate3d(${Math.round(tx)}px, 0, 0)`;
+      } else if (activeGesture.mode === "open-detail" && detailPane) {
+        const dist = Math.max(0, Math.min(w, -netDx));
+        const tx = Math.max(0, w - dist);
+        detailPane.style.transform = `translate3d(${Math.round(tx)}px, 0, 0)`;
+      }
+    },
+    { passive: false }
+  );
+
+  const onTouchFinish = (e) => {
+    if (!activeGesture) return;
+    const g = activeGesture;
+    activeGesture = null;
+    if (g.lock !== "horizontal") return;
+
+    const endTouch = e.changedTouches?.[0];
+    const lastSample = g.samples[g.samples.length - 1] || { x: g.startX, t: g.startTime };
+    const endX = endTouch ? Number(endTouch.clientX) : lastSample.x;
+    const refSample = g.samples[0] || { x: g.startX, t: g.startTime };
+    const netDx = endX - g.startX - g.lockDx;
+    const expectsPositive = g.mode === "close-right" || g.mode === "close-detail" || g.mode === "open-left";
+    const distancePx = expectsPositive ? Math.max(0, netDx) : Math.max(0, -netDx);
+    const dt = Math.max(1, nowPerfMs() - refSample.t);
+    const signedDelta = expectsPositive ? endX - refSample.x : refSample.x - endX;
+    const velocityPxPerMs = Math.max(0, signedDelta / dt);
+    const commit =
+      e.type !== "touchcancel" &&
+      shouldCommitSwipe({
+        distancePx,
+        containerWidth: g.paneWidth,
+        velocityPxPerMs,
+      });
+
+    const rightPane = document.getElementById("right-pane-region");
+    const sessionPane = document.querySelector(".session-pane");
+    const detailPane = document.getElementById("detail-pane-region");
+
+    if (g.mode === "close-right" || g.mode === "open-right") {
+      if (rightPane) {
+        rightPane.classList.remove("is-gesture-dragging");
+        void rightPane.offsetWidth;
+        rightPane.style.removeProperty("transform");
+      }
+      if (commit) {
+        const opening = g.mode === "open-right";
+        if (!opening) persistActiveRightWorkspaceState();
+        state.rightPanelOpen = opening;
+        localStorage.setItem("lmcp_ui_right_open", opening ? "1" : "0");
+        if (opening && isTabletViewport()) state.tabletDrawerOpen = false;
+        patchDrawerClassesOnly();
+        if (opening) void syncRightPanelForSession();
+      } else {
+        const bodyEl = document.getElementById("cockpit-body");
+        const backdrop = bodyEl?.querySelector(".drawer-backdrop");
+        if (backdrop) {
+          backdrop.style.setProperty("--drawer-backdrop-alpha", state.rightPanelOpen ? "1" : "0");
+        }
+      }
+      settleTimer = setTimeout(finalizeSettle, 180);
+      return;
+    }
+
+    if (g.mode === "close-left" || g.mode === "open-left") {
+      if (sessionPane) {
+        sessionPane.classList.remove("is-gesture-dragging");
+        void sessionPane.offsetWidth;
+        sessionPane.style.removeProperty("transform");
+      }
+      if (commit) {
+        const opening = g.mode === "open-left";
+        state.tabletDrawerOpen = opening;
+        if (opening && isTabletViewport()) {
+          state.rightPanelOpen = false;
+          localStorage.setItem("lmcp_ui_right_open", "0");
+        }
+        patchDrawerClassesOnly();
+      } else {
+        const bodyEl = document.getElementById("cockpit-body");
+        const backdrop = bodyEl?.querySelector(".drawer-backdrop");
+        if (backdrop) {
+          backdrop.style.setProperty("--drawer-backdrop-alpha", state.tabletDrawerOpen ? "1" : "0");
+        }
+      }
+      settleTimer = setTimeout(finalizeSettle, 180);
+      return;
+    }
+
+    if ((g.mode === "close-detail" || g.mode === "open-detail") && detailPane) {
+      detailPane.classList.remove("is-gesture-dragging");
+      detailPane.classList.add("is-gesture-settling");
+      void detailPane.offsetWidth;
+
+      const targetTx =
+        (g.mode === "close-detail" && commit) || (g.mode === "open-detail" && !commit)
+          ? "translate3d(100%, 0, 0)"
+          : "translate3d(0, 0, 0)";
+      detailPane.style.transform = targetTx;
+
+      if (commit) {
+        if (g.mode === "close-detail") {
+          enterBackToListState({ useRender: false });
+        } else {
+          resumeActiveSession({ usePatchMasterDetail: true });
+        }
+      }
+
+      const onEnd = (ev) => {
+        if (ev.target !== detailPane || ev.propertyName !== "transform") return;
+        finalizeSettle();
+      };
+      settleTransitionClean = () => {
+        detailPane.removeEventListener("transitionend", onEnd);
+      };
+      detailPane.addEventListener("transitionend", onEnd);
+      settleTimer = setTimeout(finalizeSettle, 190);
+    }
+  };
+
+  document.addEventListener("touchend", onTouchFinish, { passive: true });
+  document.addEventListener("touchcancel", onTouchFinish, { passive: true });
+}
+
 async function bootstrap() {
   applyTheme(state.theme, { persist: false });
   syncLanguage();
   bindThemeSyncEngine();
   bindMobileViewportEngine();
+  bindMobileSwipeGestureEngine();
   bindSelectionQuoteEngine();
   bindVisibilitySyncEngine();
   installUiVersionWatcher();
@@ -2670,6 +3337,10 @@ async function loadCockpitData({ initial = false, targetId = state.selectedId, k
         { replace: true }
       );
     }
+  }
+
+  if (initial && !effectiveTargetId && isPhoneViewport()) {
+    state.rightPanelOpen = false;
   }
 
   if (initial && !effectiveTargetId && !isPhoneViewport()) {
@@ -3197,10 +3868,10 @@ function escapeAttrSelectorValue(val) {
   return str.replace(/["\\]/g, "\\$&");
 }
 
-function patchDetailPaneOnly() {
+function patchDetailPaneOnly({ skipHistorySync = false } = {}) {
   const detailPane = document.getElementById("detail-pane-region");
   if (!detailPane) {
-    render();
+    render({ skipHistorySync });
     return;
   }
   const shell = document.getElementById("cockpit-shell") || document.querySelector(".cockpit-shell");
@@ -3213,6 +3884,7 @@ function patchDetailPaneOnly() {
     bodyEl.classList.toggle("mobile-detail-open", Boolean(state.mobileDetailOpen));
     bodyEl.classList.toggle("tablet-drawer-open", Boolean(state.tabletDrawerOpen));
   }
+  patchMobileActiveReturnSlot();
   const listEl = document.getElementById("session-list-region");
   if (listEl) {
     for (const item of listEl.querySelectorAll(".session-item.is-selected")) {
@@ -3263,6 +3935,9 @@ function patchDetailPaneOnly() {
   }
   const composerEl = document.getElementById("composer-input");
   if (composerEl) autoResizeComposer(composerEl);
+  if (!skipHistorySync) {
+    mobileHistory.scheduleSync();
+  }
 }
 
 async function selectSessionById(id) {
@@ -3902,6 +4577,27 @@ function deriveRelativeWorkspacePath(absPath, baseCwd) {
   if (fullNorm.toLowerCase().startsWith(`${baseNorm.toLowerCase()}/`)) {
     return fullNorm.slice(baseNorm.length + 1);
   }
+  if (state.lightboxImage) {
+    const wb = wbCopy();
+    const img = state.lightboxImage;
+    return `
+      <div class="modal-backdrop is-lightbox-backdrop" data-action="close-modals">
+        <div class="modal-card lightbox-modal-card" data-stop-prop="1">
+          <div class="modal-head hg-hatch">
+            <div class="modal-head-left">
+              <span class="modal-tag">[ ${esc(wb.lightboxTag || "MEDIA // PREVIEW")} ]</span>
+              <h3 class="modal-title">${esc(img.alt || wb.lightboxTitle || "Image Preview")}</h3>
+            </div>
+            <button type="button" class="btn btn-icon btn-compact" data-action="close-modals" aria-label="${esc(UI_COPY.permsModal.close)}">${ICONS.close}</button>
+          </div>
+          <div class="modal-body lightbox-modal-body">
+            <img class="lightbox-img" src="${esc(img.src)}" alt="${esc(img.alt || "")}" />
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   return "";
 }
 
@@ -4639,6 +5335,27 @@ function resolveClientUiVersion() {
     const v = new URL(import.meta.url).searchParams.get("v");
     if (v && /^[0-9a-f]{8,16}$/i.test(v.trim())) return v.trim();
   } catch {}
+  if (state.lightboxImage) {
+    const wb = wbCopy();
+    const img = state.lightboxImage;
+    return `
+      <div class="modal-backdrop is-lightbox-backdrop" data-action="close-modals">
+        <div class="modal-card lightbox-modal-card" data-stop-prop="1">
+          <div class="modal-head hg-hatch">
+            <div class="modal-head-left">
+              <span class="modal-tag">[ ${esc(wb.lightboxTag || "MEDIA // PREVIEW")} ]</span>
+              <h3 class="modal-title">${esc(img.alt || wb.lightboxTitle || "Image Preview")}</h3>
+            </div>
+            <button type="button" class="btn btn-icon btn-compact" data-action="close-modals" aria-label="${esc(UI_COPY.permsModal.close)}">${ICONS.close}</button>
+          </div>
+          <div class="modal-body lightbox-modal-body">
+            <img class="lightbox-img" src="${esc(img.src)}" alt="${esc(img.alt || "")}" />
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   return "";
 }
 
@@ -4692,6 +5409,9 @@ function dismissUiUpdateBanner() {
   state.uiUpdatePending = false;
   state.uiUpdateAutoReloading = false;
   renderToasts();
+  if (!skipHistorySync) {
+    mobileHistory.scheduleSync();
+  }
 }
 
 async function executeScheduledUiReload() {
@@ -5619,6 +6339,27 @@ function renderComboListMarkup(kind) {
         : "";
     return `${upHtml}${rowsHtml}${mentionOverflowHtml}`;
   }
+  if (state.lightboxImage) {
+    const wb = wbCopy();
+    const img = state.lightboxImage;
+    return `
+      <div class="modal-backdrop is-lightbox-backdrop" data-action="close-modals">
+        <div class="modal-card lightbox-modal-card" data-stop-prop="1">
+          <div class="modal-head hg-hatch">
+            <div class="modal-head-left">
+              <span class="modal-tag">[ ${esc(wb.lightboxTag || "MEDIA // PREVIEW")} ]</span>
+              <h3 class="modal-title">${esc(img.alt || wb.lightboxTitle || "Image Preview")}</h3>
+            </div>
+            <button type="button" class="btn btn-icon btn-compact" data-action="close-modals" aria-label="${esc(UI_COPY.permsModal.close)}">${ICONS.close}</button>
+          </div>
+          <div class="modal-body lightbox-modal-body">
+            <img class="lightbox-img" src="${esc(img.src)}" alt="${esc(img.alt || "")}" />
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   return "";
 }
 
@@ -6107,6 +6848,27 @@ function renderTimelineHistoryBarContent(detail) {
     );
     return `<span class="timeline-history-end">${esc(label)}</span>`;
   }
+  if (state.lightboxImage) {
+    const wb = wbCopy();
+    const img = state.lightboxImage;
+    return `
+      <div class="modal-backdrop is-lightbox-backdrop" data-action="close-modals">
+        <div class="modal-card lightbox-modal-card" data-stop-prop="1">
+          <div class="modal-head hg-hatch">
+            <div class="modal-head-left">
+              <span class="modal-tag">[ ${esc(wb.lightboxTag || "MEDIA // PREVIEW")} ]</span>
+              <h3 class="modal-title">${esc(img.alt || wb.lightboxTitle || "Image Preview")}</h3>
+            </div>
+            <button type="button" class="btn btn-icon btn-compact" data-action="close-modals" aria-label="${esc(UI_COPY.permsModal.close)}">${ICONS.close}</button>
+          </div>
+          <div class="modal-body lightbox-modal-body">
+            <img class="lightbox-img" src="${esc(img.src)}" alt="${esc(img.alt || "")}" />
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   return "";
 }
 
@@ -6491,11 +7253,12 @@ function renderComposerRingWrapMarkup(detail) {
   `;
 }
 
-function patchRingWrapOnly() {
+function patchRingWrapOnly({ skipHistorySync = false } = {}) {
   const wrap = document.getElementById("composer-ring-wrap");
   if (!wrap || !state.activeDetail) return;
   wrap.outerHTML = renderComposerRingWrapMarkup(state.activeDetail);
   if (state.ringPopoverOpen) positionRingPopover();
+  if (!skipHistorySync) mobileHistory.scheduleSync();
 }
 
 function renderComposerChipsMarkup(detail) {
@@ -6805,6 +7568,27 @@ function renderComposerStopButtonMarkup(detail) {
     const title = UI_COPY.session.stopUnsupported || "Remote stop is not supported on this engine";
     return `<button type="button" class="btn btn-stop-unsupported composer-stop-btn" data-stop-mode="unsupported" disabled title="${esc(title)}" aria-label="${esc(title)}">${ICONS.stop}<span>${esc(label)}</span></button>`;
   }
+  if (state.lightboxImage) {
+    const wb = wbCopy();
+    const img = state.lightboxImage;
+    return `
+      <div class="modal-backdrop is-lightbox-backdrop" data-action="close-modals">
+        <div class="modal-card lightbox-modal-card" data-stop-prop="1">
+          <div class="modal-head hg-hatch">
+            <div class="modal-head-left">
+              <span class="modal-tag">[ ${esc(wb.lightboxTag || "MEDIA // PREVIEW")} ]</span>
+              <h3 class="modal-title">${esc(img.alt || wb.lightboxTitle || "Image Preview")}</h3>
+            </div>
+            <button type="button" class="btn btn-icon btn-compact" data-action="close-modals" aria-label="${esc(UI_COPY.permsModal.close)}">${ICONS.close}</button>
+          </div>
+          <div class="modal-body lightbox-modal-body">
+            <img class="lightbox-img" src="${esc(img.src)}" alt="${esc(img.alt || "")}" />
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   return "";
 }
 
@@ -9556,6 +10340,27 @@ function renderModalsMarkup() {
     `;
   }
 
+  if (state.lightboxImage) {
+    const wb = wbCopy();
+    const img = state.lightboxImage;
+    return `
+      <div class="modal-backdrop is-lightbox-backdrop" data-action="close-modals">
+        <div class="modal-card lightbox-modal-card" data-stop-prop="1">
+          <div class="modal-head hg-hatch">
+            <div class="modal-head-left">
+              <span class="modal-tag">[ ${esc(wb.lightboxTag || "MEDIA // PREVIEW")} ]</span>
+              <h3 class="modal-title">${esc(img.alt || wb.lightboxTitle || "Image Preview")}</h3>
+            </div>
+            <button type="button" class="btn btn-icon btn-compact" data-action="close-modals" aria-label="${esc(UI_COPY.permsModal.close)}">${ICONS.close}</button>
+          </div>
+          <div class="modal-body lightbox-modal-body">
+            <img class="lightbox-img" src="${esc(img.src)}" alt="${esc(img.alt || "")}" />
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   return "";
 }
 
@@ -9588,7 +10393,7 @@ function renderToasts() {
   stack.innerHTML = items.join("");
 }
 
-function render() {
+function render({ skipHistorySync = false } = {}) {
   const root = document.getElementById("app");
   if (!root) return;
 
@@ -9756,6 +10561,7 @@ function render() {
               >${esc(state.batchMode ? UI_COPY.session.batchDone || "Done" : UI_COPY.session.batchSelect || "Select")}</button>
             </div>
           </div>
+          <div id="mobile-active-return-slot">${renderMobileActiveReturnBarMarkup()}</div>
           <div class="filter-bar">
             <div class="search-filter-row">
               <div class="search-box">
@@ -9989,6 +10795,9 @@ function render() {
     positionComposerPopovers();
   }
   renderToasts();
+  if (!skipHistorySync) {
+    mobileHistory.scheduleSync();
+  }
 }
 
 function advanceSessionListWindow(sessListEl) {
@@ -10032,7 +10841,7 @@ function bindSessionListSentinelObserver(sessListEl) {
   listSentinelObserver.observe(sentinel);
 }
 
-function dismissOpenComboInPlace() {
+function dismissOpenComboInPlace({ skipHistorySync = false } = {}) {
   if (!state.openCombo) return;
   const closedCombo = state.openCombo;
   state.openCombo = "";
@@ -10059,6 +10868,7 @@ function dismissOpenComboInPlace() {
     const ms = resolveComposerModelState(state.activeDetail);
     modelBtn.classList.toggle("is-active", Boolean(ms.savedModel || ms.curEffort));
   }
+  if (!skipHistorySync) mobileHistory.scheduleSync();
 }
 
 // Prevent collapsing text selection before quote pill click fires
@@ -10142,11 +10952,24 @@ document.addEventListener("click", async (e) => {
       menuBtn.classList.remove("is-open");
       menuBtn.setAttribute("aria-expanded", "false");
     }
+    mobileHistory.scheduleSync();
   }
   if (state.rttPopoverOpen && !clickTarget?.closest(".rtt-wrap")) {
     state.rttPopoverOpen = false;
     state.rttPopoverOrigin = "";
     for (const pop of document.querySelectorAll("#rtt-popover")) pop.remove();
+    mobileHistory.scheduleSync();
+  }
+  const previewImgEl =
+    !clickTarget?.closest("[data-action], a") &&
+    clickTarget?.closest?.("img.md-img, img.composer-att-thumb, .wb-image-checker img");
+  if (previewImgEl instanceof HTMLImageElement && (previewImgEl.currentSrc || previewImgEl.src)) {
+    state.lightboxImage = {
+      src: previewImgEl.currentSrc || previewImgEl.src,
+      alt: previewImgEl.alt || "",
+    };
+    render();
+    return;
   }
   const stopProp = e.target.closest("[data-stop-prop]");
   const actionEl = e.target.closest("[data-action]");
@@ -10242,15 +11065,22 @@ document.addEventListener("click", async (e) => {
 
   if (action === "toggle-tablet-drawer") {
     state.tabletDrawerOpen = !state.tabletDrawerOpen;
-    if (state.tabletDrawerOpen && isTabletViewport()) state.rightPanelOpen = false;
-    render();
+    if (state.tabletDrawerOpen && isTabletViewport()) {
+      state.rightPanelOpen = false;
+      localStorage.setItem("lmcp_ui_right_open", "0");
+    }
+    patchDrawerClassesOnly();
     return;
   }
 
   if (action === "close-drawers") {
     state.tabletDrawerOpen = false;
-    if (isDrawerRightViewport()) state.rightPanelOpen = false;
-    render();
+    if (isDrawerRightViewport()) {
+      if (state.rightPanelOpen) persistActiveRightWorkspaceState();
+      state.rightPanelOpen = false;
+      localStorage.setItem("lmcp_ui_right_open", "0");
+    }
+    patchDrawerClassesOnly();
     return;
   }
 
@@ -10261,7 +11091,7 @@ document.addEventListener("click", async (e) => {
     state.rightPanelOpen = !state.rightPanelOpen;
     localStorage.setItem("lmcp_ui_right_open", state.rightPanelOpen ? "1" : "0");
     if (state.rightPanelOpen && isTabletViewport()) state.tabletDrawerOpen = false;
-    render();
+    patchDrawerClassesOnly();
     if (state.rightPanelOpen) {
       await syncRightPanelForSession();
     }
@@ -11330,24 +12160,12 @@ document.addEventListener("click", async (e) => {
   }
 
   if (action === "back-list") {
-    state.mobileDetailOpen = false;
-    state.loadingDetailFor = "";
-    state.showDetailSkeleton = "";
-    clearTimeout(detailSkeletonTimer);
-    if (detailAbort) {
-      try { detailAbort.abort(); } catch {}
-    }
-    const basePath = buildChatBasePath();
-    if (window.history.state?.lmcpFromList) {
-      try { window.history.back(); } catch {}
-    } else if (window.location.pathname !== basePath) {
-      try { window.history.replaceState({ lmcpList: true }, "", basePath); } catch {}
-    }
-    render();
-    const listEl = document.getElementById("session-list-region");
-    if (listEl && state.sessionListScrollTop > 0) {
-      listEl.scrollTop = state.sessionListScrollTop;
-    }
+    enterBackToListState({ useRender: true });
+    return;
+  }
+
+  if (action === "resume-active-session") {
+    resumeActiveSession();
     return;
   }
 
@@ -11609,6 +12427,7 @@ document.addEventListener("click", async (e) => {
     state.showPermsModal = false;
     state.showQuotaModal = false;
     state.filesDeleteModal = null;
+    state.lightboxImage = null;
     closeEnvSecretModalState();
     render();
   }
@@ -11871,13 +12690,14 @@ document.addEventListener("keydown", (e) => {
       patchRingWrapOnly();
     } else if (state.openCombo) {
       dismissOpenComboInPlace();
-    } else if (state.showCreateModal || state.showProjectModal || state.showPermsModal || state.showQuotaModal || state.showEnvSecretModal || state.filesDeleteModal) {
+    } else if (hasAnyOpenModal()) {
       if (state.filesDeleteModal?.deleting) return;
       state.showCreateModal = false;
       state.showProjectModal = false;
       state.showPermsModal = false;
       state.showQuotaModal = false;
       state.filesDeleteModal = null;
+      state.lightboxImage = null;
       closeEnvSecretModalState();
       render();
     } else if (state.filesCreatingKind) {
@@ -11897,10 +12717,12 @@ document.addEventListener("keydown", (e) => {
       render();
     } else if (state.tabletDrawerOpen) {
       state.tabletDrawerOpen = false;
-      render();
+      patchDrawerClassesOnly();
     } else if (state.rightPanelOpen && isDrawerRightViewport()) {
+      persistActiveRightWorkspaceState();
       state.rightPanelOpen = false;
-      render();
+      localStorage.setItem("lmcp_ui_right_open", "0");
+      patchDrawerClassesOnly();
     }
   }
 });

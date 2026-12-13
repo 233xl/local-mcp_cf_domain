@@ -736,6 +736,9 @@ const ZH_COPY = Object.freeze({
     runningShort: "运行中",
     sendingStatus: "投递中…",
     stoppingShort: "停止中…",
+    resumeActiveChat: "继续当前会话",
+    lightboxTag: "MEDIA // PREVIEW",
+    lightboxTitle: "大图预览",
   },
   desktop: {
     win: {
@@ -2098,6 +2101,9 @@ const EN_COPY = Object.freeze({
     runningShort: "Running",
     sendingStatus: "Sending…",
     stoppingShort: "Stopping…",
+    resumeActiveChat: "Resume active chat",
+    lightboxTag: "MEDIA // PREVIEW",
+    lightboxTitle: "Image Preview",
   },
   desktop: {
     win: {
@@ -3460,6 +3466,9 @@ const JA_COPY = Object.freeze({
     runningShort: "実行中",
     sendingStatus: "送信中…",
     stoppingShort: "停止中…",
+    resumeActiveChat: "現在の会話に戻る",
+    lightboxTag: "MEDIA // PREVIEW",
+    lightboxTitle: "画像プレビュー",
   },
   desktop: {
     win: {

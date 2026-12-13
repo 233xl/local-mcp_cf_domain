@@ -253,6 +253,7 @@ export async function buildWebUi({ silent = false } = {}) {
       path.join(publicDir, "turn-timeline.js"),
       path.join(publicDir, "session-context-helpers.js"),
       path.join(publicDir, "composer-attachments.js"),
+      path.join(publicDir, "mobile-nav-helpers.js"),
       path.join(publicDir, "secret-env-helpers.js"),
       path.join(publicDir, "toast-queue.js"),
     ];

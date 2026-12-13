@@ -7858,3 +7858,143 @@ html:not(.dark) .wb-image-checker {
     gap: 6px;
   }
 }
+
+/* Mobile Active-Session Return Bar, Lightbox Preview & 3-Column Spatial Swipe Gestures */
+.mobile-active-return-bar {
+  display: none;
+}
+
+.lightbox-modal-card {
+  max-width: min(92vw, 960px);
+}
+
+.lightbox-modal-body {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+}
+
+.lightbox-img {
+  display: block;
+  max-width: 100%;
+  max-height: 74dvh;
+  object-fit: contain;
+  border-radius: 2px;
+}
+
+.is-gesture-dragging {
+  transition: none !important;
+}
+
+.is-gesture-settling {
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+}
+
+.cockpit-body .right-pane.is-gesture-dragging,
+.cockpit-body .session-pane.is-gesture-dragging {
+  pointer-events: auto;
+}
+
+@media (min-width: 640px) and (max-width: 1279px) {
+  .cockpit-body .drawer-backdrop {
+    opacity: var(--drawer-backdrop-alpha, 1);
+    transition: opacity 160ms linear;
+  }
+
+  .cockpit-body.is-swiping-drawer .drawer-backdrop {
+    display: block;
+    position: fixed;
+    top: var(--topbar-h);
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 40;
+    background: rgba(0, 0, 0, 0.44);
+  }
+}
+
+@media (max-width: 639px) {
+  .cockpit-shell:not(.is-mobile-detail) .mobile-active-return-bar,
+  .cockpit-shell.is-swiping-master-detail .mobile-active-return-bar {
+    display: flex;
+    width: 100%;
+    min-height: 36px;
+    padding: 6px var(--edge-x);
+    border: 0;
+    border-bottom: 1px solid var(--border);
+    border-left: 3px solid var(--gold);
+    border-radius: 0;
+    background: var(--gold-soft);
+    color: var(--fg);
+    font-size: 13px;
+    align-items: center;
+    gap: 7px;
+    cursor: pointer;
+    text-align: left;
+    flex-shrink: 0;
+    box-sizing: border-box;
+    overflow: hidden;
+  }
+
+  .cockpit-shell.is-mobile-detail:not(.is-swiping-master-detail) .mobile-active-return-bar {
+    display: none;
+  }
+
+  .mobile-active-return-bar .status-pill {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    flex-shrink: 0;
+  }
+
+  .mobile-active-return-label {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--fg);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .mobile-active-return-title {
+    font-size: 13px;
+    color: var(--muted);
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .mobile-active-return-arrow {
+    display: inline-flex;
+    align-items: center;
+    color: var(--muted);
+    flex-shrink: 0;
+  }
+
+  .cockpit-shell.is-swiping-master-detail .topbar {
+    display: flex;
+    z-index: 42;
+  }
+
+  .cockpit-shell.is-swiping-master-detail .cockpit-body .session-pane {
+    display: flex;
+    grid-column: 1 / -1;
+    grid-row: 1;
+    z-index: 42;
+  }
+
+  .cockpit-shell.is-swiping-master-detail .cockpit-body .detail-pane {
+    display: flex;
+    position: fixed;
+    top: var(--app-vtop, 0px);
+    left: 0;
+    right: 0;
+    height: var(--app-vh, 100dvh);
+    z-index: 48;
+    background: var(--bg);
+    box-shadow: var(--shadow-modal);
+    will-change: transform;
+  }
+}
