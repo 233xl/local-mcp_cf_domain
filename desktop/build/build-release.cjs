@@ -423,6 +423,7 @@ async function buildBaseUnpacked(targetDir, { portable, icoPath }) {
     "desktop/preload.cjs",
     "desktop/runtime-manager.cjs",
     "desktop/tunnel-subdomain.cjs",
+    "desktop/cloudflare-auth-helper.cjs",
     "desktop/frp-helper.cjs",
     "desktop/tsfunnel-helper.cjs",
     "desktop/icon-gen.cjs",

@@ -7,6 +7,7 @@ const {
   dialog,
   ipcMain,
   Menu,
+  net,
   Notification,
   nativeImage,
   nativeTheme,
@@ -365,6 +366,13 @@ class McpDesktopApplication {
       mode: paths.mode,
       instanceId: FIXED_INSTANCE_ID,
       isIsolatedInstance: Boolean(FIXED_INSTANCE_ID || FIXED_DATA_DIR_OVERRIDE),
+      externalFetch: (input, init) => {
+        if (app.isReady() && net && typeof net.fetch === "function") {
+          const target = input instanceof URL ? input.href : input;
+          return net.fetch(target, init);
+        }
+        return globalThis.fetch(input, init);
+      },
     });
     this.runtime.setPerformanceContext(STARTUP_PERF.hardwareProfile);
     activeRuntimeForErrors = this.runtime;
@@ -2403,9 +2411,12 @@ async function doOpenDir(){
         case "startSession":
           return await this.runtime.startSession(payload);
         case "stopSession":
+          this.closeCfAuthOverlay();
           return await this.runtime.stopSession();
         case "authorizeCloudflare":
           return await this.runtime.authorizeCloudflareLogin({ reset: Boolean(payload?.reset) });
+        case "resolveCloudflareZone":
+          return await this.runtime.resolveCloudflareZoneInfo({ force: Boolean(payload?.force) });
         case "suggestCfPrefix":
           return { prefix: this.runtime.suggestCloudflarePrefix() };
         case "cancelCloudflareAuth":

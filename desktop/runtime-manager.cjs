@@ -72,6 +72,30 @@ const {
   generateTunnelSubdomainPrefix,
 } = require("./tunnel-subdomain.cjs");
 const {
+  normalizeCfAuthZoneName,
+  normalizeCfAuthHostname,
+  deriveCfAuthPrefix,
+  resolveZoneBoundHostname,
+  reconcileCfAuthSettingsPatch,
+  resolveEffectiveCfHostname,
+  hasUsableCloudflareCertFile,
+  readCloudflareCertMetaFromFile,
+  backupCloudflareCert,
+  restoreCloudflareCert,
+  cleanupCloudflareCertBackup,
+  adoptDownloadedCloudflareCert,
+  isLoopbackUrl,
+  resolveLiveControlPlaneProxy,
+  buildCloudflareControlPlaneEnv,
+  fetchViaHttpProxy,
+  fetchJsonViaOptionalProxy,
+  isCloudflareNetworkResetOrProxyError,
+  formatCloudflareAuthError,
+  classifyCloudflareDnsRouteError,
+} = require("./cloudflare-auth-helper.cjs");
+
+const ORIGINAL_GLOBAL_FETCH = globalThis.fetch;
+const {
   DEFAULT_RELEASE_URL,
   DEFAULT_UPDATE_POLICY,
   buildUnifiedUpdateState,
@@ -232,7 +256,7 @@ function isTunnelTransportError(err) {
       hasTransportSignal = true;
     }
     if (
-      /fetch failed|ECONNRESET|ETIMEDOUT|ECONNREFUSED|UND_ERR_SOCKET|socket hang up|network error|aborted|timed out/i.test(
+      /fetch failed|net::ERR_|ECONNRESET|ETIMEDOUT|ECONNREFUSED|UND_ERR_SOCKET|socket hang up|network error|aborted|timed out/i.test(
         msg
       )
     ) {
@@ -322,47 +346,6 @@ function parseReleaseMarkdownNotes(rawBody) {
   }
   const primary = notesI18n.zh?.length ? notesI18n.zh : flat.slice(0, 6);
   return { notes: primary, notesI18n };
-}
-
-function adoptDownloadedCloudflareCert({
-  startedAt = 0,
-  homeDir = os.homedir(),
-  downloadsDir,
-  targetCertPath,
-} = {}) {
-  const certPath = targetCertPath || path.join(homeDir, ".cloudflared", "cert.pem");
-  if (fs.existsSync(certPath)) {
-    return { adopted: false, exists: true, certPath };
-  }
-  const dlPath = path.join(downloadsDir || path.join(homeDir, "Downloads"), "cert.pem");
-  if (!fs.existsSync(dlPath)) {
-    return { adopted: false, exists: false, certPath, reason: "missing" };
-  }
-  try {
-    const st = fs.statSync(dlPath);
-    if (!st.isFile()) {
-      return { adopted: false, exists: false, certPath, reason: "not_file" };
-    }
-    if (startedAt && st.mtimeMs < startedAt - 2000) {
-      return { adopted: false, exists: false, certPath, reason: "stale" };
-    }
-    const content = fs.readFileSync(dlPath, "utf8");
-    if (!content.includes("ARGO TUNNEL TOKEN")) {
-      return { adopted: false, exists: false, certPath, reason: "invalid_token" };
-    }
-    fs.mkdirSync(path.dirname(certPath), { recursive: true });
-    try {
-      fs.renameSync(dlPath, certPath);
-    } catch {
-      fs.copyFileSync(dlPath, certPath);
-      try {
-        fs.unlinkSync(dlPath);
-      } catch {}
-    }
-    return { adopted: true, exists: true, certPath, sourcePath: dlPath };
-  } catch (err) {
-    return { adopted: false, exists: false, certPath, reason: err?.message || "error" };
-  }
 }
 
 function computeSrcCodeHash(rootDir) {
@@ -538,6 +521,8 @@ class RuntimeManager extends EventEmitter {
     this.binDir = options.binDir || "";
     this.isBundled = Boolean(options.isBundled);
     this.mode = options.mode || "dev";
+    this.externalFetch = typeof options.externalFetch === "function" ? options.externalFetch : null;
+    this.forceProxyFetch = Boolean(options.forceProxyFetch);
     this.updateSources = Array.isArray(options.updateSources) && options.updateSources.length > 0 ? options.updateSources : UPDATE_SOURCES;
     this.allowLoopbackPatchForTests = Boolean(options.allowLoopbackPatchForTests);
     this.updateBucketSeed =
@@ -725,6 +710,7 @@ class RuntimeManager extends EventEmitter {
     this.trackedTunnelChildren = new Set();
     this.cfAuthChild = null;
     this.cfAuthLoginUrl = "";
+    this.cfAuthSession = null;
     this.tailscaleState = {
       step: "idle",
       authUrl: "",
@@ -1459,7 +1445,7 @@ class RuntimeManager extends EventEmitter {
     }
     const timer = setTimeout(() => ctrl.abort(), 6000);
     try {
-      const res = await fetch(url, {
+      const res = await this.fetchPublic(url, {
         signal: ctrl.signal,
         headers: {
           Accept: "application/json",
@@ -1610,7 +1596,7 @@ class RuntimeManager extends EventEmitter {
     const probeUrl = cand.downloadUrl;
     if (!probeUrl || probeUrl === cand.releasePage) return false;
     try {
-      const res = await fetch(probeUrl, {
+      const res = await this.fetchPublic(probeUrl, {
         method: "HEAD",
         redirect: "follow",
         signal: AbortSignal.timeout(4000),
@@ -2007,7 +1993,7 @@ class RuntimeManager extends EventEmitter {
     try {
       const timeoutSig = AbortSignal.timeout(timeoutMs);
       const combinedSig = signal ? AbortSignal.any([timeoutSig, signal]) : timeoutSig;
-      const res = await fetch(url, {
+      const res = await this.fetchPublic(url, {
         method: "HEAD",
         redirect: "follow",
         signal: combinedSig,
@@ -2221,7 +2207,7 @@ class RuntimeManager extends EventEmitter {
       }
       const timer = setTimeout(() => ctrl.abort(new Error("Request timeout")), timeoutMs);
       try {
-        const res = await fetch(url, {
+        const res = await this.fetchPublic(url, {
           redirect: "follow",
           signal: ctrl.signal,
           headers: { Accept: accept, "User-Agent": `LocalMCP/${this.appVersion}` },
@@ -2792,7 +2778,7 @@ class RuntimeManager extends EventEmitter {
             return { ok: false, cancelled: true };
           }
           resetStallTimer();
-          const res = await fetch(rawUrl, {
+          const res = await this.fetchPublic(rawUrl, {
             redirect: "follow",
             signal: attemptCtrl.signal,
             headers,
@@ -3599,12 +3585,18 @@ class RuntimeManager extends EventEmitter {
         next[key] = String(diskObj[key]).trim();
       }
     }
+    if (has("cfAuthZoneName") && diskObj.cfAuthZoneName !== undefined && diskObj.cfAuthZoneName !== null) {
+      next.cfAuthZoneName = normalizeCfAuthZoneName(diskObj.cfAuthZoneName);
+    }
     if (has("cfAuthHostname") && diskObj.cfAuthHostname !== undefined && diskObj.cfAuthHostname !== null) {
-      next.cfAuthHostname = String(diskObj.cfAuthHostname)
-        .trim()
-        .replace(/^https?:\/\//i, "")
-        .replace(/\/.*$/, "")
-        .toLowerCase();
+      const norm = normalizeCfAuthHostname(diskObj.cfAuthHostname);
+      next.cfAuthHostname = norm.ok
+        ? norm.hostname
+        : String(diskObj.cfAuthHostname)
+            .trim()
+            .replace(/^https?:\/\//i, "")
+            .replace(/\/.*$/, "")
+            .toLowerCase();
     }
     if (has("frpServerPort")) {
       const port = Number(diskObj.frpServerPort);
@@ -3834,27 +3826,7 @@ class RuntimeManager extends EventEmitter {
       rest.windowBounds = normalizeWindowBounds(rest.windowBounds);
     }
     const languageChanged = rest.language !== undefined && rest.language !== this.settings.language;
-    if (rest.cfAuthHostname !== undefined) {
-      rest.cfAuthHostname = String(rest.cfAuthHostname || "")
-        .trim()
-        .replace(/^https?:\/\//i, "")
-        .replace(/\/.*$/, "")
-        .toLowerCase();
-    }
-    if (rest.cfAuthPrefix !== undefined) {
-      const rawPrefix = String(rest.cfAuthPrefix ?? "").trim();
-      const cleanedPrefix = sanitizeCfAuthPrefixInput(rawPrefix, {
-        maxLength: TUNNEL_SUBDOMAIN_MAX_LENGTH,
-      });
-      if (rawPrefix && !cleanedPrefix) {
-        throw new Error("子域名前缀仅支持小写字母、数字和连字符（最多 32 位）");
-      }
-      rest.cfAuthPrefix = cleanedPrefix;
-      const zone = String(rest.cfAuthZoneName ?? this.settings.cfAuthZoneName ?? "").trim();
-      if (zone && rest.cfAuthHostname === undefined) {
-        rest.cfAuthHostname = cleanedPrefix ? `${cleanedPrefix}.${zone}` : zone;
-      }
-    }
+    Object.assign(rest, reconcileCfAuthSettingsPatch(this.settings, rest));
 
     if (rest.disabledSkills !== undefined) {
       rest.disabledSkills = Array.isArray(rest.disabledSkills)
@@ -4384,21 +4356,13 @@ class RuntimeManager extends EventEmitter {
         defaultDeviceName: this.getDefaultDeviceName(),
         cfAuthAuthorized: this.hasCloudflareCert(),
         cfAuthHostname: this.settings.cfAuthHostname || "",
-        cfAuthPrefix: (() => {
-          const host = String(this.settings.cfAuthHostname || "").trim().toLowerCase();
-          const zone = String(this.settings.cfAuthZoneName || "").trim().toLowerCase();
-          if (host && zone) {
-            if (host === zone) return "";
-            if (host.endsWith(`.${zone}`)) return host.slice(0, -(zone.length + 1));
-          }
-          if (this.settings.cfAuthPrefix !== undefined && this.settings.cfAuthPrefix !== null) {
-            return String(this.settings.cfAuthPrefix);
-          }
-          return this._suggestedCfPrefix || this.getDefaultCfAuthPrefix();
-        })(),
+        cfAuthPrefix: deriveCfAuthPrefix(
+          this.settings,
+          this._suggestedCfPrefix || this.getDefaultCfAuthPrefix()
+        ),
         defaultCfAuthPrefix: this._suggestedCfPrefix || this.getDefaultCfAuthPrefix(),
         cfAuthPrefixMaxLength: TUNNEL_SUBDOMAIN_MAX_LENGTH,
-        cfAuthZoneName: this.settings.cfAuthZoneName || "",
+        cfAuthZoneName: normalizeCfAuthZoneName(this.settings.cfAuthZoneName),
         cfAuthLoginUrl: this.cfAuthLoginUrl || "",
         frpServerAddr: this.settings.frpServerAddr || "",
         frpServerPort: Number(this.settings.frpServerPort) || 7000,
@@ -4743,14 +4707,21 @@ class RuntimeManager extends EventEmitter {
       return this.getSnapshot();
     } catch (err) {
       if (this.generation === gen) {
-        const msg = err instanceof Error ? err.message : String(err);
         await this.cleanupChildrenOnly();
         this.resetTailscaleStateForUi();
-        this.phase = "error";
-        this.phaseDetail = "";
-        this.errorMessage = msg;
-        this.writeAppLog("error", `Session start failed: ${msg}`);
-        this.emitState();
+        if (err?.canceled) {
+          this.phase = "idle";
+          this.phaseDetail = "";
+          this.errorMessage = "";
+          this.emitState();
+        } else {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.phase = "error";
+          this.phaseDetail = "";
+          this.errorMessage = msg;
+          this.writeAppLog("error", `Session start failed: ${msg}`);
+          this.emitState();
+        }
       }
       return this.getSnapshot();
     }
@@ -4913,6 +4884,7 @@ class RuntimeManager extends EventEmitter {
     this.reconnectWaitSec = 0;
     this.stopBackendSse();
     this._wakeTailscaleRecheckWaiters();
+    this.cancelCloudflareAuth({ silent: true });
     const backend = this.backendChild;
     this.backendChild = null;
     await Promise.all([
@@ -5486,12 +5458,23 @@ class RuntimeManager extends EventEmitter {
     return this.getSnapshot();
   }
 
+  getCloudflareConfigDir() {
+    return this.cfConfigDir || path.join(os.homedir(), ".cloudflared");
+  }
+
+  getCloudflareCertPath() {
+    return path.join(this.getCloudflareConfigDir(), "cert.pem");
+  }
+
   hasCloudflareCert() {
-    return fs.existsSync(path.join(os.homedir(), ".cloudflared", "cert.pem"));
+    return hasUsableCloudflareCertFile(this.getCloudflareCertPath());
   }
 
   tryAdoptDownloadedCloudflareCert(opts = {}) {
-    const res = adoptDownloadedCloudflareCert(opts);
+    const res = adoptDownloadedCloudflareCert({
+      targetCertPath: this.getCloudflareCertPath(),
+      ...opts,
+    });
     if (res.adopted) {
       this.writeAppLog("info", `Adopted browser-downloaded Cloudflare cert into ${res.certPath}`);
     }
@@ -5499,175 +5482,347 @@ class RuntimeManager extends EventEmitter {
   }
 
   readCloudflareCertMeta() {
-    const certPath = path.join(os.homedir(), ".cloudflared", "cert.pem");
-    if (!fs.existsSync(certPath)) return null;
+    return readCloudflareCertMetaFromFile(this.getCloudflareCertPath());
+  }
+
+  async resolveCloudflareControlPlaneProxy() {
     try {
-      const raw = fs.readFileSync(certPath, "utf8");
-      const m = raw.match(/-----BEGIN ARGO TUNNEL TOKEN-----([\s\S]+?)-----END ARGO TUNNEL TOKEN-----/);
-      if (!m) return null;
-      const decoded = JSON.parse(Buffer.from(m[1].replace(/\s+/g, ""), "base64").toString("utf8"));
-      return {
-        zoneID: String(decoded?.zoneID || "").trim(),
-        accountID: String(decoded?.accountID || "").trim(),
-        apiToken: String(decoded?.apiToken || "").trim(),
-      };
+      return await resolveLiveControlPlaneProxy();
     } catch {
-      return null;
+      return "";
     }
+  }
+
+  async fetchPublic(input, init = {}) {
+    const rawUrl =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+        ? input.href
+        : String(input?.url || "");
+    if (isLoopbackUrl(rawUrl)) {
+      return await fetch(input, init);
+    }
+
+    if (typeof this.externalFetch === "function") {
+      try {
+        return await this.externalFetch(input instanceof URL ? input.href : input, init);
+      } catch (err) {
+        if (init?.signal?.aborted) throw err;
+        const msg = String(err?.message || err || "");
+        if (/ERR_PROXY_CONNECTION_FAILED|ERR_TUNNEL_CONNECTION_FAILED|ERR_NO_SUPPORTED_PROXIES/i.test(msg)) {
+          this.writeAppLog("warn", `System proxy fetch failed (${msg}); falling back to direct fetch`);
+          return await fetch(input, init);
+        }
+        throw err;
+      }
+    }
+
+    let directErr = null;
+    try {
+      return await fetch(input, init);
+    } catch (err) {
+      if (init?.signal?.aborted) throw err;
+      directErr = err;
+    }
+
+    const canUseProxyFallback =
+      (globalThis.fetch === ORIGINAL_GLOBAL_FETCH || this.forceProxyFetch) &&
+      isTunnelTransportError(directErr) &&
+      /^https?:\/\//i.test(rawUrl);
+    if (canUseProxyFallback) {
+      const proxyUrl = await this.resolveCloudflareControlPlaneProxy();
+      if (/^https?:\/\//i.test(proxyUrl)) {
+        return await fetchViaHttpProxy(input, init, { proxyUrl });
+      }
+    }
+    throw directErr;
+  }
+
+  async execCloudflareControlPlane(cfBin, args, { timeout = 15000, proxyUrl } = {}) {
+    const resolvedProxy = proxyUrl !== undefined ? String(proxyUrl || "").trim() : await this.resolveCloudflareControlPlaneProxy();
+    const runWithEnv = async (envObj) =>
+      await execFileAsync(cfBin, args, {
+        env: envObj,
+        timeout,
+        windowsHide: true,
+      });
+
+    if (resolvedProxy) {
+      try {
+        return await runWithEnv(
+          buildCloudflareControlPlaneEnv(process.env, {
+            proxyUrl: resolvedProxy,
+            cleanEnvFn: buildCleanTunnelEnv,
+          })
+        );
+      } catch (err) {
+        const msg = `${err?.stderr || ""}\n${err?.stdout || ""}\n${err?.message || ""}`;
+        if (/proxyconnect|407\s+proxy|bad gateway|proxy.*refused/i.test(msg)) {
+          this.writeAppLog(
+            "warn",
+            `Cloudflare control-plane proxy (${resolvedProxy}) failed for '${args.join(" ")}'; retrying direct`
+          );
+          return await runWithEnv(buildCleanTunnelEnv());
+        }
+        throw err;
+      }
+    }
+    return await runWithEnv(buildCleanTunnelEnv());
   }
 
   async resolveCloudflareZoneInfo({ force = false } = {}) {
     const meta = this.readCloudflareCertMeta();
+    const existingZone = normalizeCfAuthZoneName(this.settings.cfAuthZoneName);
     if (!meta?.zoneID || !meta?.apiToken) {
-      return { zoneName: this.settings.cfAuthZoneName || "", zoneID: "" };
+      return { zoneName: existingZone, zoneID: "", hostname: this.settings.cfAuthHostname || "" };
     }
-    if (!force && this.settings.cfAuthZoneId === meta.zoneID && this.settings.cfAuthZoneName) {
-      return { zoneName: this.settings.cfAuthZoneName, zoneID: meta.zoneID };
+    if (!force && this.settings.cfAuthZoneId === meta.zoneID && existingZone) {
+      const bound = resolveEffectiveCfHostname(this.settings, {
+        defaultPrefix: this._suggestedCfPrefix || this.getDefaultCfAuthPrefix(),
+      });
+      return { zoneName: existingZone, zoneID: meta.zoneID, hostname: bound };
     }
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 8000);
-    try {
-      const res = await fetch(`https://api.cloudflare.com/client/v4/zones/${meta.zoneID}`, {
-        signal: ctrl.signal,
+    const proxyUrl = await this.resolveCloudflareControlPlaneProxy();
+    const res = await fetchJsonViaOptionalProxy(
+      `https://api.cloudflare.com/client/v4/zones/${meta.zoneID}`,
+      {
+        timeoutMs: 8000,
+        proxyUrl,
+        fetchFn: (u, o) => this.fetchPublic(u, o),
         headers: {
           Authorization: `Bearer ${meta.apiToken}`,
           Accept: "application/json",
         },
-      });
-      if (!res.ok) return { zoneName: this.settings.cfAuthZoneName || "", zoneID: meta.zoneID };
-      const data = await res.json();
-      const zoneName = String(data?.result?.name || "").trim().toLowerCase();
-      if (!zoneName) return { zoneName: this.settings.cfAuthZoneName || "", zoneID: meta.zoneID };
-
-      const hasSavedPrefix =
-        this.settings.cfAuthPrefix !== undefined && this.settings.cfAuthPrefix !== null;
-      const prefix = hasSavedPrefix
-        ? sanitizeCfAuthPrefixInput(this.settings.cfAuthPrefix, {
-            maxLength: TUNNEL_SUBDOMAIN_MAX_LENGTH,
-          })
-        : (this._suggestedCfPrefix || this.getDefaultCfAuthPrefix());
-      const currentHost = String(this.settings.cfAuthHostname || "").trim().toLowerCase();
-      const hostMatchesZone =
-        Boolean(currentHost) && (currentHost === zoneName || currentHost.endsWith(`.${zoneName}`));
-      const nextHost = hostMatchesZone
-        ? currentHost
-        : (prefix ? `${prefix}.${zoneName}` : zoneName);
-      const nextPatch = {
-        cfAuthZoneId: meta.zoneID,
-        cfAuthZoneName: zoneName,
-        cfAuthHostname: nextHost,
-      };
-      if (!hostMatchesZone && !hasSavedPrefix) {
-        nextPatch.cfAuthPrefix = prefix;
       }
-      this.saveSettings(nextPatch);
-      this.emitState();
-      return { zoneName, zoneID: meta.zoneID, hostname: nextHost };
-    } finally {
-      clearTimeout(timer);
+    );
+    if (!res.ok) {
+      return { zoneName: existingZone, zoneID: meta.zoneID, hostname: this.settings.cfAuthHostname || "" };
     }
+    const zoneName = normalizeCfAuthZoneName(res.json?.result?.name);
+    if (!zoneName) {
+      return { zoneName: existingZone, zoneID: meta.zoneID, hostname: this.settings.cfAuthHostname || "" };
+    }
+
+    const zoneChanged = Boolean(this.settings.cfAuthZoneId && this.settings.cfAuthZoneId !== meta.zoneID);
+    if (zoneChanged) {
+      this.clearCloudflareAuthTunnelState();
+    }
+
+    const hasSavedPrefix =
+      this.settings.cfAuthPrefix !== undefined && this.settings.cfAuthPrefix !== null;
+    const resolved = resolveZoneBoundHostname({
+      zoneName,
+      currentHostname: zoneChanged ? "" : this.settings.cfAuthHostname,
+      savedPrefix: this.settings.cfAuthPrefix,
+      hasSavedPrefix,
+      defaultPrefix: this._suggestedCfPrefix || this.getDefaultCfAuthPrefix(),
+    });
+    const nextPatch = {
+      cfAuthZoneId: meta.zoneID,
+      cfAuthZoneName: zoneName,
+      cfAuthPrefix: resolved.prefix,
+      cfAuthHostname: resolved.hostname,
+    };
+    this.saveSettings(nextPatch);
+    this.emitState();
+    return { zoneName, zoneID: meta.zoneID, hostname: resolved.hostname, prefix: resolved.prefix };
   }
 
-  cancelCloudflareAuth() {
-    if (this.cfAuthChild) {
-      try {
-        this.cfAuthChild.kill();
-      } catch {}
-      this.cfAuthChild = null;
+  cancelCloudflareAuth({ silent = false } = {}) {
+    const activeSession = this.cfAuthSession;
+    if (activeSession) {
+      activeSession.canceled = true;
+      this.cfAuthSession = null;
     }
+    const child = this.cfAuthChild;
+    this.cfAuthChild = null;
+    if (child) {
+      try {
+        child.kill();
+      } catch {}
+    }
+    const hadUrl = Boolean(this.cfAuthLoginUrl);
     this.cfAuthLoginUrl = "";
-    this.emitState();
-    return { ok: true };
+    if (!silent || hadUrl || activeSession || child) {
+      this.emitState();
+    }
+    return { ok: true, canceled: true };
   }
 
   async authorizeCloudflareLogin({ reset = false } = {}) {
     const cfBin = this.resolveCloudflaredBinary();
-    const certPath = path.join(this.cfConfigDir || path.join(os.homedir(), ".cloudflared"), "cert.pem");
+    const certPath = this.getCloudflareCertPath();
+    this.cancelCloudflareAuth({ silent: true });
+
+    let certBackupPath = "";
     if (reset && fs.existsSync(certPath)) {
-      this.clearCloudflareAuthTunnelState();
-      try {
-        fs.unlinkSync(certPath);
-      } catch {}
+      certBackupPath = backupCloudflareCert(certPath);
     }
-    this.cancelCloudflareAuth();
-    const startedAt = Date.now();
-    return await new Promise((resolve, reject) => {
-      let settled = false;
-      const child = spawn(cfBin, ["tunnel", "login"], {
-        cwd: this.dataDir,
-        env: buildCleanTunnelEnv(),
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
+
+    const session = { canceled: false };
+    this.cfAuthSession = session;
+
+    const liveProxy = await this.resolveCloudflareControlPlaneProxy();
+    if (session.canceled) {
+      restoreCloudflareCert(certPath, certBackupPath);
+      this.emitState();
+      return { ok: false, canceled: true };
+    }
+
+    const runSingleLoginAttempt = async (proxyUrl) => {
+      const startedAt = Date.now();
+      const loginEnv = buildCloudflareControlPlaneEnv(process.env, {
+        proxyUrl,
+        cleanEnvFn: buildCleanTunnelEnv,
       });
-      this.cfAuthChild = child;
-      let errText = "";
-      const inspectChunk = (chunk) => {
-        const text = chunk.toString();
-        errText += text;
-        const urlMatch = text.match(/https:\/\/dash\.cloudflare\.com\/[^\s"'<>]+/i);
-        if (urlMatch && urlMatch[0] !== this.cfAuthLoginUrl) {
-          this.cfAuthLoginUrl = urlMatch[0];
-          this.emitState();
-        }
-      };
-      for (const stream of [child.stdout, child.stderr]) {
-        if (!stream) continue;
-        stream.on("data", inspectChunk);
+      if (proxyUrl) {
+        this.writeAppLog("info", `Cloudflare tunnel login using system proxy ${proxyUrl}`);
       }
-      const finishSuccess = async () => {
-        this.cfAuthChild = null;
-        this.cfAuthLoginUrl = "";
-        let zoneInfo = { zoneName: "", hostname: this.settings.cfAuthHostname || "" };
-        try {
-          zoneInfo = await this.resolveCloudflareZoneInfo({ force: true });
-        } catch {}
-        this.emitState();
-        this.emit("cf-auth-succeeded", zoneInfo);
-        resolve({ ok: true, ...zoneInfo });
-      };
-      const poll = setInterval(() => {
-        if (settled) return;
-        if (!this.hasCloudflareCert()) {
-          this.tryAdoptDownloadedCloudflareCert({ startedAt });
+      return await new Promise((resolve, reject) => {
+        let settled = false;
+        const child = spawn(cfBin, ["tunnel", "login"], {
+          cwd: this.dataDir,
+          env: loginEnv,
+          stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true,
+        });
+        this.cfAuthChild = child;
+        let errText = "";
+        const inspectChunk = (chunk) => {
+          const text = chunk.toString();
+          errText += text;
+          const urlMatch = text.match(/https:\/\/dash\.cloudflare\.com\/[^\s"'<>]+/i);
+          if (urlMatch && urlMatch[0] !== this.cfAuthLoginUrl && !session.canceled) {
+            this.cfAuthLoginUrl = urlMatch[0];
+            this.emitState();
+          }
+        };
+        for (const stream of [child.stdout, child.stderr]) {
+          if (!stream) continue;
+          stream.on("data", inspectChunk);
         }
-        if (this.hasCloudflareCert()) {
-          settled = true;
-          clearInterval(poll);
-          setTimeout(() => {
-            try {
-              child.kill();
-            } catch {}
-          }, 800);
-          void finishSuccess();
-        }
-      }, 500);
-      child.once("error", (err) => {
-        if (!settled) {
-          settled = true;
-          clearInterval(poll);
-          this.cfAuthChild = null;
+
+        const finishSuccess = async () => {
+          cleanupCloudflareCertBackup(certBackupPath);
+          if (reset) {
+            this.clearCloudflareAuthTunnelState();
+            this.saveSettings({ cfAuthZoneId: "", cfAuthZoneName: "" });
+          }
+          if (this.cfAuthSession === session) this.cfAuthSession = null;
+          if (this.cfAuthChild === child) this.cfAuthChild = null;
           this.cfAuthLoginUrl = "";
+          let zoneInfo = { zoneName: "", hostname: this.settings.cfAuthHostname || "" };
+          try {
+            zoneInfo = await this.resolveCloudflareZoneInfo({ force: true });
+          } catch {}
           this.emitState();
+          this.emit("cf-auth-succeeded", zoneInfo);
+          resolve({ ok: true, ...zoneInfo });
+        };
+
+        const poll = setInterval(() => {
+          if (settled) return;
+          if (session.canceled) {
+            settled = true;
+            clearInterval(poll);
+            try { child.kill(); } catch {}
+            resolve({ ok: false, canceled: true });
+            return;
+          }
+          if (!this.hasCloudflareCert()) {
+            this.tryAdoptDownloadedCloudflareCert({ startedAt });
+          }
+          if (this.hasCloudflareCert()) {
+            settled = true;
+            clearInterval(poll);
+            setTimeout(() => {
+              try {
+                child.kill();
+              } catch {}
+            }, 800);
+            void finishSuccess();
+          }
+        }, 500);
+
+        child.once("error", (err) => {
+          clearInterval(poll);
+          if (settled) return;
+          settled = true;
+          if (this.cfAuthChild === child) this.cfAuthChild = null;
+          this.cfAuthLoginUrl = "";
+          if (session.canceled) {
+            resolve({ ok: false, canceled: true });
+            return;
+          }
           reject(err);
-        }
+        });
+
+        child.once("exit", (code) => {
+          clearInterval(poll);
+          if (settled) return;
+          settled = true;
+          if (this.cfAuthChild === child) this.cfAuthChild = null;
+          this.cfAuthLoginUrl = "";
+          if (session.canceled) {
+            resolve({ ok: false, canceled: true });
+            return;
+          }
+          const adoptRes = this.hasCloudflareCert()
+            ? { adopted: false }
+            : this.tryAdoptDownloadedCloudflareCert({ startedAt });
+          if (this.hasCloudflareCert() && (code === 0 || adoptRes.adopted)) {
+            void finishSuccess();
+          } else {
+            const failErr = new Error(
+              formatCloudflareAuthError(errText, { usedProxy: Boolean(proxyUrl), proxyUrl })
+            );
+            failErr.rawOutput = errText;
+            failErr.elapsedMs = Date.now() - startedAt;
+            failErr.usedProxy = Boolean(proxyUrl);
+            reject(failErr);
+          }
+        });
       });
-      child.once("exit", (code) => {
-        clearInterval(poll);
-        if (settled) return;
-        settled = true;
-        this.cfAuthChild = null;
-        this.cfAuthLoginUrl = "";
-        const adoptRes = this.hasCloudflareCert()
-          ? { adopted: false }
-          : this.tryAdoptDownloadedCloudflareCert({ startedAt });
-        if (this.hasCloudflareCert() && (code === 0 || adoptRes.adopted)) {
-          void finishSuccess();
+    };
+
+    try {
+      let res;
+      try {
+        res = await runSingleLoginAttempt(liveProxy);
+      } catch (firstErr) {
+        const shouldRetryDirect =
+          !session.canceled &&
+          Boolean(liveProxy) &&
+          firstErr?.elapsedMs < 10000 &&
+          !this.hasCloudflareCert() &&
+          /proxyconnect|407\s+proxy|bad gateway|proxy.*refused/i.test(String(firstErr?.rawOutput || ""));
+        if (shouldRetryDirect) {
+          this.writeAppLog(
+            "warn",
+            `Cloudflare tunnel login via proxy (${liveProxy}) failed quickly; retrying direct`
+          );
+          res = await runSingleLoginAttempt("");
         } else {
-          this.emitState();
-          reject(new Error(errText.trim().slice(-140) || "Cloudflare 浏览器授权未完成"));
+          throw firstErr;
         }
-      });
-    });
+      }
+      if (res?.canceled || session.canceled) {
+        restoreCloudflareCert(certPath, certBackupPath);
+        if (this.cfAuthSession === session) this.cfAuthSession = null;
+        this.cfAuthLoginUrl = "";
+        this.emitState();
+        return { ok: false, canceled: true };
+      }
+      return res;
+    } catch (err) {
+      restoreCloudflareCert(certPath, certBackupPath);
+      if (this.cfAuthSession === session) this.cfAuthSession = null;
+      this.cfAuthChild = null;
+      this.cfAuthLoginUrl = "";
+      this.emitState();
+      throw err;
+    }
   }
 
   async testFrpConnection({ serverAddr, serverPort } = {}) {
@@ -5866,7 +6021,7 @@ class RuntimeManager extends EventEmitter {
     return entry;
   }
 
-  getReusableCloudflareAuthTunnelState(tunnelName, hostname) {
+  getReusableCloudflareAuthTunnelState(tunnelName, hostname, certMeta = null) {
     const entry = this.getCloudflareAuthTunnelState();
     if (!entry) return null;
     const cleanName = String(tunnelName || "").trim();
@@ -5877,6 +6032,13 @@ class RuntimeManager extends EventEmitter {
     const credentialsFile = String(entry.credentialsFile || "").trim();
     if (!cleanName || !cleanHost || !tunnelId || !credentialsFile) return null;
     if (entryName !== cleanName || entryHost !== cleanHost) return null;
+    const activeMeta = certMeta || this.readCloudflareCertMeta();
+    if (activeMeta?.zoneID && entry.certZoneId && String(entry.certZoneId).trim() !== activeMeta.zoneID) {
+      return null;
+    }
+    if (activeMeta?.accountID && entry.certAccountId && String(entry.certAccountId).trim() !== activeMeta.accountID) {
+      return null;
+    }
     if (!this.isValidCloudflareCredentialsFile(credentialsFile, tunnelId)) return null;
     return {
       tunnelName: entryName,
@@ -5887,13 +6049,22 @@ class RuntimeManager extends EventEmitter {
     };
   }
 
-  saveCloudflareAuthTunnelState({ tunnelName, tunnelId, credentialsFile, hostname, now = Date.now() } = {}) {
+  saveCloudflareAuthTunnelState({
+    tunnelName,
+    tunnelId,
+    credentialsFile,
+    hostname,
+    certZoneId = "",
+    certAccountId = "",
+    now = Date.now(),
+  } = {}) {
     const cleanName = String(tunnelName || "").trim();
     const cleanId = String(tunnelId || "").trim();
     const cleanCred = String(credentialsFile || "").trim();
     const cleanHost = String(hostname || "").trim();
     if (!cleanName || !cleanId || !cleanCred || !cleanHost) return false;
     const existing = this.readTunnelRuntimeState() || {};
+    const activeMeta = (!certZoneId || !certAccountId) ? this.readCloudflareCertMeta() : null;
     return this.writeTunnelRuntimeState({
       ...existing,
       cloudflareAuth: {
@@ -5901,6 +6072,8 @@ class RuntimeManager extends EventEmitter {
         tunnelId: cleanId,
         credentialsFile: cleanCred,
         hostname: cleanHost,
+        ...(certZoneId || activeMeta?.zoneID ? { certZoneId: String(certZoneId || activeMeta.zoneID) } : {}),
+        ...(certAccountId || activeMeta?.accountID ? { certAccountId: String(certAccountId || activeMeta.accountID) } : {}),
         verifiedAt: now,
       },
     });
@@ -6561,7 +6734,7 @@ class RuntimeManager extends EventEmitter {
         : typeof this.tsfunnelProbeFn === "function"
         ? this.tsfunnelProbeFn
         : async (targetUrl, { signal } = {}) => {
-            const resp = await fetch(targetUrl, {
+            const resp = await this.fetchPublic(targetUrl, {
               method: "GET",
               redirect: "manual",
               signal,
@@ -6729,6 +6902,17 @@ class RuntimeManager extends EventEmitter {
     this.phaseDetail = "正在连接 Tailscale 网络";
     this.emitState();
 
+    const tsProxyUrl = await this.resolveCloudflareControlPlaneProxy();
+    if (this.generation !== gen) return "";
+    const tsEnv = buildCloudflareControlPlaneEnv(process.env, {
+      proxyUrl: tsProxyUrl,
+      cleanEnvFn: buildCleanTunnelEnv,
+    });
+    const tsAuthKey = String(this.settings?.tailscaleAuthKey || process.env.TS_AUTHKEY || "").trim();
+    if (tsAuthKey) {
+      tsEnv.TS_AUTHKEY = tsAuthKey;
+    }
+
     const spawned = await new Promise((resolve, reject) => {
       let settled = false;
       let child = null;
@@ -6757,12 +6941,6 @@ class RuntimeManager extends EventEmitter {
         "--retry-interval",
         "3s",
       ];
-
-      const tsEnv = buildCleanTunnelEnv();
-      const tsAuthKey = String(this.settings?.tailscaleAuthKey || process.env.TS_AUTHKEY || "").trim();
-      if (tsAuthKey) {
-        tsEnv.TS_AUTHKEY = tsAuthKey;
-      }
 
       child = this.tsfunnelSpawnFn(tsBin, args, {
         cwd: this.dataDir,
@@ -7127,38 +7305,83 @@ class RuntimeManager extends EventEmitter {
       return wrapped;
     };
 
-    const hostname = String(this.settings.cfAuthHostname || "").trim();
+    const defaultCfPrefix = this._suggestedCfPrefix || this.getDefaultCfAuthPrefix();
     let tunnelName = String(this.settings.cfAuthTunnelName || "mcp-local-control").trim() || "mcp-local-control";
-    let cfLease = this.acquireFixedTunnelLease("cloudflare_auth", {
-      hostname,
-      cfTunnelName: tunnelName,
-    }, port);
+    const initialHostname = resolveEffectiveCfHostname(this.settings, { defaultPrefix: defaultCfPrefix });
+    let cfLease = initialHostname
+      ? this.acquireFixedTunnelLease(
+          "cloudflare_auth",
+          {
+            hostname: initialHostname,
+            cfTunnelName: tunnelName,
+          },
+          port
+        )
+      : null;
 
     if (!this.hasCloudflareCert()) {
       this.phaseDetail = "请在浏览器中点击授权 (仅此一次)";
       this.emitState();
       try {
-        await this.authorizeCloudflareLogin();
+        const authRes = await this.authorizeCloudflareLogin();
+        if (authRes?.canceled) {
+          const cancelErr = new Error("已取消 Cloudflare 授权");
+          cancelErr.canceled = true;
+          throw cancelErr;
+        }
       } catch (err) {
+        if (err?.canceled) throw err;
         throw markControlPlaneError(err);
       }
       if (this.generation !== gen) return "";
     }
+
+    if (this.hasCloudflareCert() && !normalizeCfAuthZoneName(this.settings.cfAuthZoneName)) {
+      try {
+        await this.resolveCloudflareZoneInfo();
+      } catch {}
+      if (this.generation !== gen) return "";
+    }
+
+    const hostname = resolveEffectiveCfHostname(this.settings, { defaultPrefix: defaultCfPrefix });
     if (!hostname) {
       throw markControlPlaneError(new Error("请在设置中填写一次绑定域名"));
     }
+    const authorizedZone = normalizeCfAuthZoneName(this.settings.cfAuthZoneName);
+    if (authorizedZone && hostname !== authorizedZone && !hostname.endsWith(`.${authorizedZone}`)) {
+      throw markControlPlaneError(
+        new Error(
+          `绑定域名 ${hostname} 不属于当前已授权的 Cloudflare 域名（${authorizedZone}），请修改前缀/域名或点击「重新授权域名」`
+        )
+      );
+    }
+    if (!cfLease || hostname !== initialHostname) {
+      cfLease = this.acquireFixedTunnelLease(
+        "cloudflare_auth",
+        {
+          hostname,
+          cfTunnelName: tunnelName,
+        },
+        port
+      );
+    }
 
     const cfBin = this.resolveCloudflaredBinary();
-    const cfDir = this.cfConfigDir || path.join(os.homedir(), ".cloudflared");
+    const cfDir = this.getCloudflareConfigDir();
+    const certMeta = this.readCloudflareCertMeta();
     const isActiveTunnel = (t) => Boolean(t?.id) && (!t.deleted_at || String(t.deleted_at).startsWith("0001-01-01"));
     const hasLocalCred = (id) => Boolean(id) && this.isValidCloudflareCredentialsFile(path.join(cfDir, `${id}.json`), id);
-    const cfEnv = buildCleanTunnelEnv();
+    const liveProxyUrl = await this.resolveCloudflareControlPlaneProxy();
+    const cfEnv = buildCloudflareControlPlaneEnv(process.env, {
+      proxyUrl: liveProxyUrl,
+      cleanEnvFn: buildCleanTunnelEnv,
+    });
 
     let tunnelId = "";
     let credFile = "";
     let usedFastCache = false;
     if (!options.bypassTunnelCache) {
-      const cachedAuth = this.getReusableCloudflareAuthTunnelState(tunnelName, hostname);
+      const cachedAuth = this.getReusableCloudflareAuthTunnelState(tunnelName, hostname, certMeta);
       if (cachedAuth) {
         tunnelId = cachedAuth.tunnelId;
         credFile = cachedAuth.credentialsFile;
@@ -7173,15 +7396,16 @@ class RuntimeManager extends EventEmitter {
     if (!usedFastCache) {
       this.phaseDetail = "正在准备 Cloudflare 命名隧道";
       this.emitState();
+      const controlProxyUrl = liveProxyUrl;
 
       let activeTunnels = [];
       let listFailedErr = null;
       try {
-        const { stdout } = await execFileAsync(cfBin, ["tunnel", "list", "--output", "json"], {
-          env: cfEnv,
-          timeout: 12000,
-          windowsHide: true,
-        });
+        const { stdout } = await this.execCloudflareControlPlane(
+          cfBin,
+          ["tunnel", "list", "--output", "json"],
+          { timeout: 12000, proxyUrl: controlProxyUrl }
+        );
         const rawOut = String(stdout || "");
         const arrIdx = rawOut.indexOf("[");
         const parsed = arrIdx >= 0 ? JSON.parse(rawOut.slice(arrIdx)) : null;
@@ -7253,11 +7477,11 @@ class RuntimeManager extends EventEmitter {
           }
 
           try {
-            const { stdout, stderr } = await execFileAsync(cfBin, ["tunnel", "create", tunnelName], {
-              env: cfEnv,
-              timeout: 15000,
-              windowsHide: true,
-            });
+            const { stdout, stderr } = await this.execCloudflareControlPlane(
+              cfBin,
+              ["tunnel", "create", tunnelName],
+              { timeout: 15000, proxyUrl: controlProxyUrl }
+            );
             const m = `${stdout}\n${stderr}`.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
             if (!m) throw new Error("创建 Cloudflare 命名隧道失败");
             tunnelId = m[1];
@@ -7274,13 +7498,21 @@ class RuntimeManager extends EventEmitter {
       this.emitState();
 
       try {
-        await execFileAsync(cfBin, ["tunnel", "route", "dns", "--overwrite-dns", tunnelId, hostname], {
-          env: cfEnv,
-          timeout: 15000,
-          windowsHide: true,
+        await this.execCloudflareControlPlane(
+          cfBin,
+          ["tunnel", "route", "dns", "--overwrite-dns", tunnelId, hostname],
+          { timeout: 15000, proxyUrl: controlProxyUrl }
+        );
+      } catch (routeErr) {
+        const classified = classifyCloudflareDnsRouteError(routeErr, {
+          hostname,
+          zoneName: authorizedZone,
         });
-      } catch {
-        // Ignore if DNS record already points to this tunnel.
+        if (!classified.benign) {
+          const wrapped = markControlPlaneError(new Error(classified.message));
+          wrapped.cause = routeErr;
+          throw wrapped;
+        }
       }
     }
 
@@ -7399,6 +7631,8 @@ class RuntimeManager extends EventEmitter {
               tunnelId,
               credentialsFile: credFile,
               hostname,
+              certZoneId: certMeta?.zoneID || "",
+              certAccountId: certMeta?.accountID || "",
             };
             settled = true;
             clearTimeout(timer);
@@ -7571,6 +7805,13 @@ class RuntimeManager extends EventEmitter {
     const registerTimeoutMs =
       Number(options.registerTimeoutMs) > 0 ? Number(options.registerTimeoutMs) : defaultRegisterTimeoutMs;
 
+    const quickProxyUrl = await this.resolveCloudflareControlPlaneProxy();
+    if (this.generation !== gen) return "";
+    const quickEnv = buildCloudflareControlPlaneEnv(process.env, {
+      proxyUrl: quickProxyUrl,
+      cleanEnvFn: buildCleanTunnelEnv,
+    });
+
     return await new Promise((resolve, reject) => {
       let settled = false;
       let child = null;
@@ -7591,7 +7832,7 @@ class RuntimeManager extends EventEmitter {
         ["tunnel", "--url", localUrl, "--protocol", protocol, "--no-autoupdate", "--metrics", `127.0.0.1:${metricsPort}`],
         {
           cwd: this.dataDir,
-          env: buildCleanTunnelEnv(),
+          env: quickEnv,
           stdio: ["ignore", "pipe", "pipe"],
           windowsHide: true,
         }
@@ -7806,7 +8047,7 @@ class RuntimeManager extends EventEmitter {
     const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 
     try {
-      const res = await fetch(`${cleanOrigin}/health`, {
+      const res = await this.fetchPublic(`${cleanOrigin}/health`, {
         method: "GET",
         headers: {
           accept: "application/json",
@@ -8266,7 +8507,7 @@ class RuntimeManager extends EventEmitter {
         const transport = new transportMod.StreamableHTTPClientTransport(urlObj, {
           requestInit: { headers: { "x-secret-key": secret } },
           fetch: (input, init) =>
-            fetch(input, {
+            this.fetchPublic(input, {
               ...init,
               signal: AbortSignal.any([
                 ...(init?.signal ? [init.signal] : []),

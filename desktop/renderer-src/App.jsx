@@ -141,6 +141,8 @@ function deriveCfPrefix(settings) {
 }
 
 const CF_PREFIX_MAX_LENGTH = 32;
+const CF_HOSTNAME_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
 function sanitizeCfPrefixInput(raw, maxLength = CF_PREFIX_MAX_LENGTH) {
   const limit = Math.max(1, Math.min(63, Number(maxLength) || CF_PREFIX_MAX_LENGTH));
@@ -154,6 +156,35 @@ function sanitizeCfPrefixInput(raw, maxLength = CF_PREFIX_MAX_LENGTH) {
     .replace(/^-+|-+$/g, "");
   if (!normalized) return "";
   return normalized.slice(0, limit).replace(/-+$/g, "");
+}
+
+function normalizeCfHostInput(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return { ok: true, hostname: "" };
+  const cleaned = trimmed
+    .replace(/^https?:\/\//i, "")
+    .replace(/[/?#].*$/, "")
+    .replace(/:\d+$/, "")
+    .replace(/^\.+|\.+$/g, "")
+    .toLowerCase();
+  if (!cleaned) return { ok: true, hostname: "" };
+  if (cleaned.length > 253 || !CF_HOSTNAME_RE.test(cleaned)) {
+    return { ok: false, hostname: cleaned };
+  }
+  return { ok: true, hostname: cleaned };
+}
+
+function deriveCfDisplayZone(settings) {
+  const zone = String(settings?.cfAuthZoneName || "").trim().toLowerCase();
+  if (zone) return zone;
+  const host = String(settings?.cfAuthHostname || "").trim().toLowerCase();
+  if (!host) return "";
+  const prefix = sanitizeCfPrefixInput(settings?.cfAuthPrefix || "");
+  if (prefix && host.startsWith(`${prefix}.`)) {
+    const rest = host.slice(prefix.length + 1);
+    if (rest.includes(".")) return rest;
+  }
+  return host;
 }
 
 function toRemoteChatUrl(rawUrl) {
@@ -1794,6 +1825,20 @@ export default function App() {
   const [deviceNameDraft, setDeviceNameDraft] = useState("");
   const [cfHostDraft, setCfHostDraft] = useState("");
   const [cfPrefixDraft, setCfPrefixDraft] = useState("");
+  const lastSyncedCfRef = useRef({ cfAuthHostname: "", cfAuthPrefix: "" });
+  const syncCfDraftsFromSettings = (settingsObj, { force = false } = {}) => {
+    if (!settingsObj) return;
+    const nextHost = String(settingsObj.cfAuthHostname || "");
+    const nextPrefix = deriveCfPrefix(settingsObj);
+    const prev = lastSyncedCfRef.current;
+    if (force || nextHost !== prev.cfAuthHostname) {
+      setCfHostDraft(nextHost);
+    }
+    if (force || nextPrefix !== prev.cfAuthPrefix) {
+      setCfPrefixDraft(nextPrefix);
+    }
+    lastSyncedCfRef.current = { cfAuthHostname: nextHost, cfAuthPrefix: nextPrefix };
+  };
   const [secretDraft, setSecretDraft] = useState("");
   const [frpTesting, setFrpTesting] = useState(false);
   const frpFromSettings = (s = {}) => ({
@@ -2458,8 +2503,7 @@ export default function App() {
         setState(initState);
         lastPhaseRef.current = initState.phase;
         setDeviceNameDraft(initState.settings?.deviceName || "");
-        setCfHostDraft(initState.settings?.cfAuthHostname || "");
-        setCfPrefixDraft(deriveCfPrefix(initState.settings));
+        syncCfDraftsFromSettings(initState.settings, { force: true });
         setSecretDraft(initState.settings?.customSecretKey || "");
         const initFrp = frpFromSettings(initState.settings);
         lastSyncedFrpRef.current = initFrp;
@@ -2485,6 +2529,7 @@ export default function App() {
         lastPhaseRef.current !== "connected" && next.phase === "connected";
       lastPhaseRef.current = next.phase;
       setState(next);
+      syncCfDraftsFromSettings(next?.settings);
       syncFrpDraftFromSettings(next?.settings);
       syncTsDraftsFromSettings(next?.settings);
       if (next.phase !== "connected") setRemoteQrOpen(false);
@@ -2944,6 +2989,10 @@ export default function App() {
       setState(next);
       return;
     }
+    if (!local && curProvider === "cloudflare_auth") {
+      const flushed = await flushPendingCfDrafts();
+      if (!flushed) return;
+    }
     void api.invoke("startSession");
   };
 
@@ -2971,6 +3020,7 @@ export default function App() {
     try {
       const next = await api.invoke("updateDesktopSettings", patch);
       setState(next);
+      syncCfDraftsFromSettings(next?.settings);
       syncFrpDraftFromSettings(next?.settings);
       if (next?.settings?.customSecretKey !== undefined) {
         setSecretDraft(next.settings.customSecretKey);
@@ -2994,41 +3044,79 @@ export default function App() {
     if (ok) pushToast(dCopy.connect.keySavedToast);
   };
 
-  const commitCfPrefix = async (overridePrefix) => {
+  const commitCfPrefix = async (overridePrefix, { silent = false } = {}) => {
     const raw = overridePrefix !== undefined ? overridePrefix : cfPrefixDraft;
     const trimmedRaw = String(raw ?? "").trim();
     const cleaned = sanitizeCfPrefixInput(trimmedRaw);
     if (trimmedRaw && !cleaned) {
       setCfPrefixDraft(deriveCfPrefix(state?.settings));
       pushToast(dCopy.settings.cfPrefixInvalidToast, true);
-      return;
+      return false;
     }
     setCfPrefixDraft(cleaned);
     const next = await updateSetting({ cfAuthPrefix: cleaned });
     if (next?.settings) {
-      setCfPrefixDraft(deriveCfPrefix(next.settings));
-      if (next.settings.cfAuthHostname !== undefined) {
-        setCfHostDraft(next.settings.cfAuthHostname);
-      }
+      syncCfDraftsFromSettings(next.settings, { force: true });
     }
-    if (next) {
+    if (next && !silent) {
+      const boundViaZone = Boolean(next.settings?.cfAuthZoneName && next.settings?.cfAuthHostname);
       pushToast(
-        next.settings?.cfAuthHostname
+        boundViaZone
           ? dCopy.settings.cfBoundToast.replace("{host}", next.settings.cfAuthHostname)
           : dCopy.settings.cfPrefixSavedToast
       );
     }
+    return Boolean(next);
+  };
+
+  const commitCfHost = async (overrideHost, { silent = false } = {}) => {
+    const raw = overrideHost !== undefined ? overrideHost : cfHostDraft;
+    const norm = normalizeCfHostInput(raw);
+    if (!norm.ok) {
+      setCfHostDraft(state?.settings?.cfAuthHostname || "");
+      pushToast(dCopy.settings.cfHostInvalidToast || dCopy.settings.cfPrefixInvalidToast, true);
+      return false;
+    }
+    setCfHostDraft(norm.hostname);
+    if (norm.hostname === (state?.settings?.cfAuthHostname || "")) {
+      return true;
+    }
+    const next = await updateSetting({ cfAuthHostname: norm.hostname });
+    if (next?.settings) {
+      syncCfDraftsFromSettings(next.settings, { force: true });
+    }
+    if (next && !silent) {
+      pushToast(
+        next.settings?.cfAuthHostname
+          ? dCopy.settings.cfBoundToast.replace("{host}", next.settings.cfAuthHostname)
+          : dCopy.settings.cfHostSavedToast
+      );
+    }
+    return Boolean(next);
+  };
+
+  const flushPendingCfDrafts = async () => {
+    if (cfPrefixDraft.trim() !== deriveCfPrefix(state?.settings)) {
+      const ok = await commitCfPrefix(cfPrefixDraft, { silent: true });
+      if (!ok) return false;
+    }
+    if (
+      !state?.settings?.cfAuthZoneName &&
+      cfHostDraft.trim() !== (state?.settings?.cfAuthHostname || "")
+    ) {
+      const ok = await commitCfHost(cfHostDraft, { silent: true });
+      if (!ok) return false;
+    }
+    return true;
   };
 
   const randomizeCfPrefix = async () => {
     const next = await updateSetting({ randomizeCfAuthPrefix: true });
     if (next?.settings) {
-      setCfPrefixDraft(deriveCfPrefix(next.settings));
-      if (next.settings.cfAuthHostname !== undefined) {
-        setCfHostDraft(next.settings.cfAuthHostname);
-      }
+      syncCfDraftsFromSettings(next.settings, { force: true });
+      const boundViaZone = Boolean(next.settings.cfAuthZoneName && next.settings.cfAuthHostname);
       pushToast(
-        next.settings.cfAuthHostname
+        boundViaZone
           ? dCopy.settings.cfBoundToast.replace("{host}", next.settings.cfAuthHostname)
           : dCopy.settings.cfPrefixSavedToast
       );
@@ -3036,14 +3124,18 @@ export default function App() {
   };
 
   const startCfAuth = async (reset = false) => {
+    const flushed = await flushPendingCfDrafts();
+    if (!flushed) return;
     setCfAuthorizing(true);
     try {
       const res = await api.invoke("authorizeCloudflare", { reset });
       const next = await api.invoke("getState");
-      setState(next);
-      if (next?.settings?.cfAuthHostname) {
-        setCfHostDraft(next.settings.cfAuthHostname);
-        setCfPrefixDraft(deriveCfPrefix(next.settings));
+      if (next) {
+        setState(next);
+        syncCfDraftsFromSettings(next.settings, { force: true });
+      }
+      if (res?.canceled) {
+        return;
       }
       if (res?.zoneName) {
         pushToast(
@@ -3910,7 +4002,9 @@ export default function App() {
                                 className="flex h-8 min-w-0 flex-1 items-center rounded-[2px] border border-input bg-background px-2 transition-colors focus-within:border-[#e0ac42] dark:focus-within:border-[#dfb053]"
                                 title={
                                   state.settings.cfAuthZoneName
-                                    ? `${cfPrefixDraft.trim() || state.settings.defaultCfAuthPrefix || "mcp-device"}.${state.settings.cfAuthZoneName}`
+                                    ? cfPrefixDraft.trim()
+                                      ? `${cfPrefixDraft.trim()}.${state.settings.cfAuthZoneName}`
+                                      : state.settings.cfAuthZoneName
                                     : state.settings.cfAuthHostname || dCopy.connect.cfPrefixTitle
                                 }
                                 onMouseDown={(e) => {
@@ -3940,7 +4034,7 @@ export default function App() {
                                   }}
                                 />
                                 <span className="shrink-0 max-w-[116px] truncate font-mono text-[13px] text-muted-foreground select-none">
-                                  .{state.settings.cfAuthZoneName || dCopy.connect.cfDomainPending}
+                                  .{deriveCfDisplayZone(state.settings) || dCopy.connect.cfDomainPending}
                                 </span>
                               </div>
                               <Button
@@ -5368,8 +5462,8 @@ export default function App() {
                         <span className="truncate whitespace-nowrap text-[14px] font-semibold text-foreground">{dCopy.settings.secCloudflare}</span>
                         <span className="hidden shrink-0 whitespace-nowrap font-mono text-[13px] text-muted-foreground min-[940px]:inline">
                           {state.settings.cfAuthAuthorized
-                            ? state.settings.cfAuthZoneName
-                              ? `${dCopy.settings.cfAuthorized} · ${state.settings.cfAuthZoneName}`
+                            ? state.settings.cfAuthHostname || state.settings.cfAuthZoneName
+                              ? `${dCopy.settings.cfAuthorized} · ${state.settings.cfAuthHostname || state.settings.cfAuthZoneName}`
                               : dCopy.settings.cfAuthorized
                             : dCopy.settings.cfUnauthorized}
                         </span>
@@ -5490,9 +5584,11 @@ export default function App() {
                             onChange={(e) => setCfHostDraft(e.target.value)}
                             onBlur={() => {
                               if (cfHostDraft.trim() !== (state.settings.cfAuthHostname || "")) {
-                                void updateSetting({ cfAuthHostname: cfHostDraft.trim() });
-                                pushToast(dCopy.settings.cfHostSavedToast);
+                                void commitCfHost();
                               }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") e.currentTarget.blur();
                             }}
                           />
                         </div>
@@ -6679,8 +6775,7 @@ export default function App() {
                                     if (next) {
                                       setState(next);
                                       setDeviceNameDraft(next.settings?.deviceName || "");
-                                      setCfHostDraft(next.settings?.cfAuthHostname || "");
-                                      setCfPrefixDraft(deriveCfPrefix(next.settings));
+                                      syncCfDraftsFromSettings(next.settings, { force: true });
                                       setSecretDraft(next.settings?.customSecretKey || "");
                                       const resetFrp = frpFromSettings(next.settings);
                                       lastSyncedFrpRef.current = resetFrp;
