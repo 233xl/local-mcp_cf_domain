@@ -751,6 +751,7 @@ let liveReconnectAttempts = 0;
 let liveReconnectTimer = null;
 let liveWatchdogTimer = null;
 let livePingTimer = null;
+let liveInitialPingTimer = null;
 let graceAlertTimer = null;
 let liveLastMessageAt = 0;
 let liveSubscribed = { sessionId: "", terminalId: "", workspaceCwd: "" };
@@ -1761,7 +1762,8 @@ function resolveNetworkTelemetryView() {
   const ns = state.netStats;
   const isSse = liveMode === "sse" || ns.transportMode === "sse";
   const protoShort = isSse ? wb.netProtoShortSse || "SSE" : wb.netProtoShortWs || "WS";
-  const protoLabel = isSse ? wb.netProtoSse || "SSE Stream" : wb.netProtoWs || "WebSocket";
+  const protoLabel = isSse ? wb.netProtoSse || "SSE" : wb.netProtoWs || "WebSocket";
+  const healthyText = wb.netHealthy || "Connected";
   const alertActive = shouldShowNetworkAlert();
 
   let tone = "muted";
@@ -1787,10 +1789,11 @@ function resolveNetworkTelemetryView() {
     badgeText = `[ ${protoShort} · ${statusText} ]`;
   } else if (state.transportState === "open") {
     tone = "ok";
-    statusText = protoLabel;
+    statusText = healthyText;
     badgeText = `[ ${protoShort} ]`;
   }
 
+  const connectedCalm = state.transportState === "open" && ns.online !== false && !alertActive;
   return {
     tone,
     protoShort,
@@ -1800,7 +1803,7 @@ function resolveNetworkTelemetryView() {
     alertActive,
     alertLabel: ns.online === false ? wb.rttOffline || "Offline" : wb.rttReconnecting || "Reconnecting…",
     title: wb.rttTitle || "Click to inspect link status & probe",
-    lastText: ns.lastRttMs !== null ? `${ns.lastRttMs}ms` : wb.rttPending || "--ms",
+    lastText: ns.lastRttMs !== null ? `${ns.lastRttMs}ms` : connectedCalm ? healthyText : wb.rttPending || "--ms",
     avgText: ns.avgRttMs !== null ? `${ns.avgRttMs}ms` : wb.rttPending || "--ms",
   };
 }
@@ -1825,9 +1828,9 @@ function renderLinkRttPopoverMarkup(originKey = "") {
         <div class="rtt-popover-row"><span>${esc(wb.rttAvgLabel || "Avg RTT")}</span><strong data-rtt-field="avg">${esc(view.avgText)}</strong></div>
       </div>
       <div class="rtt-popover-foot">
-        <button type="button" class="btn btn-gold btn-compact" data-action="probe-link-rtt" ${ns.probing ? "disabled" : ""}>
+        <button type="button" class="btn btn-ghost btn-compact rtt-popover-probe-btn" data-action="probe-link-rtt" ${ns.probing ? "disabled" : ""}>
           ${ICONS.activity}
-          <span>${esc(ns.probing ? wb.rttProbing || "Probing…" : wb.rttTestBtn || "Probe Now")}</span>
+          <span>${esc(ns.probing ? wb.rttProbing || "Probing…" : wb.rttTestBtn || "Probe")}</span>
         </button>
       </div>
     </div>
@@ -1878,17 +1881,16 @@ function renderMobileMoreNetCardMarkup() {
           <span class="status-dot tone-${esc(view.tone)}"></span>
           <span data-net-field="proto">${esc(view.protoLabel)}</span>
         </span>
-        <button type="button" class="btn btn-gold btn-compact topbar-more-probe-btn" data-action="probe-link-rtt" ${ns.probing ? "disabled" : ""}>
+        <button type="button" class="btn btn-ghost btn-compact topbar-more-probe-btn" data-action="probe-link-rtt" ${ns.probing ? "disabled" : ""}>
           ${ICONS.activity}
-          <span>${esc(ns.probing ? wb.rttProbing || "Probing…" : wb.rttTestBtn || "Probe Now")}</span>
+          <span>${esc(ns.probing ? wb.rttProbing || "Probing…" : wb.rttTestBtn || "Probe")}</span>
         </button>
       </div>
       <div class="topbar-more-net-metrics">
-        <span>${esc(wb.rttLastLabel || "Ping RTT")}: <strong data-net-field="last">${esc(view.lastText)}</strong></span>
-        <span>${esc(wb.rttAvgLabel || "Avg RTT")}: <strong data-net-field="avg">${esc(view.avgText)}</strong></span>
+        <span class="topbar-more-net-metric">${esc(wb.rttLastLabel || "Ping RTT")} <strong data-net-field="last">${esc(view.lastText)}</strong></span>
+        <span class="topbar-more-net-metric">${esc(wb.rttAvgLabel || "Avg RTT")} <strong data-net-field="avg">${esc(view.avgText)}</strong></span>
       </div>
     </div>
-    <div class="topbar-more-divider"></div>
   `;
 }
 
@@ -1935,7 +1937,7 @@ function patchNetworkStatusPill() {
     if (probeBtn) {
       probeBtn.disabled = Boolean(ns.probing);
       const labelSpan = probeBtn.querySelector("span");
-      const nextBtnText = ns.probing ? wb.rttProbing || "Probing…" : wb.rttTestBtn || "Probe Now";
+      const nextBtnText = ns.probing ? wb.rttProbing || "Probing…" : wb.rttTestBtn || "Probe";
       if (labelSpan && labelSpan.textContent !== nextBtnText) labelSpan.textContent = nextBtnText;
     }
   }
@@ -1954,13 +1956,13 @@ function patchNetworkStatusPill() {
     if (probeBtn) {
       probeBtn.disabled = Boolean(ns.probing);
       const labelSpan = probeBtn.querySelector("span");
-      const nextBtnText = ns.probing ? wb.rttProbing || "Probing…" : wb.rttTestBtn || "Probe Now";
+      const nextBtnText = ns.probing ? wb.rttProbing || "Probing…" : wb.rttTestBtn || "Probe";
       if (labelSpan && labelSpan.textContent !== nextBtnText) labelSpan.textContent = nextBtnText;
     }
   }
 }
 
-async function measureWsPing(timeoutMs = 3500) {
+async function measureWsPing(timeoutMs = 3500, { record = true } = {}) {
   const ws = liveWs;
   if (!ws || ws.readyState !== WebSocket.OPEN) return null;
   const pingId = ++wsPingSeq;
@@ -1975,7 +1977,7 @@ async function measureWsPing(timeoutMs = 3500) {
       }
       resolve(null);
     }, timeoutMs);
-    pendingWsPings.set(pingId, { t0, timer, resolve });
+    pendingWsPings.set(pingId, { t0, timer, resolve, record: record !== false });
     try {
       ws.send(JSON.stringify({ type: "ping", ts: pingId }));
     } catch {
@@ -1986,17 +1988,49 @@ async function measureWsPing(timeoutMs = 3500) {
   });
 }
 
-async function measureHttpPing() {
+async function measureHttpPing({ record = true } = {}) {
   const t0 = nowPerfMs();
   try {
-    const res = await apiFetch(`/api/ui/ping?t=${Date.now()}`, { trackRtt: true });
+    const res = await apiFetch(`/api/ui/ping?t=${Date.now()}`, { trackRtt: false });
     if (res.ok) {
       const rtt = Math.max(1, Math.round(nowPerfMs() - t0));
-      recordNetworkRtt(rtt);
+      if (record) recordNetworkRtt(rtt);
       return rtt;
     }
   } catch {}
   return null;
+}
+
+async function measureQuietBaselinePing() {
+  if (!state.authenticated || !isLiveTransportOpen()) return null;
+  const pingOnce = () =>
+    liveMode === "ws" && liveWs && liveWs.readyState === WebSocket.OPEN
+      ? measureWsPing(3500, { record: false })
+      : measureHttpPing({ record: false });
+  const first = await pingOnce();
+  if (first === null) return null;
+  if (first >= 350 && state.authenticated && isLiveTransportOpen()) {
+    await new Promise((r) => setTimeout(r, 150));
+    if (state.authenticated && isLiveTransportOpen()) {
+      const second = await pingOnce();
+      if (second !== null) {
+        const clean = Math.min(first, second);
+        recordNetworkRtt(clean);
+        return clean;
+      }
+    }
+  }
+  recordNetworkRtt(first);
+  return first;
+}
+
+function scheduleInitialBaselinePing(delayMs = 450) {
+  clearTimeout(liveInitialPingTimer);
+  liveInitialPingTimer = setTimeout(() => {
+    liveInitialPingTimer = null;
+    if (!state.authenticated || !isLiveTransportOpen() || state.netStats.probing) return;
+    void measureQuietBaselinePing();
+  }, delayMs);
 }
 
 async function runActiveLinkProbe() {
@@ -2011,8 +2045,8 @@ async function runActiveLinkProbe() {
     for (let i = 0; i < 3; i += 1) {
       const rtt =
         liveMode === "ws" && liveWs && liveWs.readyState === WebSocket.OPEN
-          ? await measureWsPing(3500)
-          : await measureHttpPing();
+          ? await measureWsPing(3500, { record: false })
+          : await measureHttpPing({ record: false });
       if (rtt !== null) samples.push(rtt);
     }
     if (samples.length > 0) {
@@ -5710,8 +5744,8 @@ function bindVisibilitySyncEngine() {
     scheduleLiveHeartbeat();
     if (!isLiveTransportOpen()) {
       startLiveTransport();
-    } else if (liveMode === "ws") {
-      void measureWsPing(3500);
+    } else {
+      scheduleInitialBaselinePing(250);
     }
     void syncVisibleCockpitState({ reason: "resume" });
   });
@@ -5736,8 +5770,7 @@ function bindVisibilitySyncEngine() {
       startLiveTransport();
     } else {
       clearNetworkGraceAlert({ patch: true });
-      if (liveMode === "ws") void measureWsPing(3500);
-      else void measureHttpPing();
+      scheduleInitialBaselinePing(250);
     }
     if (!document.hidden) {
       void syncVisibleCockpitState({ reason: "resume" });
@@ -6100,7 +6133,9 @@ async function handleLiveServerMessage(msg) {
       clearTimeout(entry.timer);
       pendingWsPings.delete(msg.ts);
       const rtt = Math.max(1, Math.round(nowPerfMs() - entry.t0));
-      recordNetworkRtt(rtt);
+      if (entry.record !== false) {
+        recordNetworkRtt(rtt);
+      }
       entry.resolve(rtt);
     }
     return;
@@ -6189,6 +6224,8 @@ async function handleLiveServerMessage(msg) {
 
 function closeActiveSocketsOnly() {
   clearPendingWsPings();
+  clearTimeout(liveInitialPingTimer);
+  liveInitialPingTimer = null;
   clearTimeout(livePingTimer);
   livePingTimer = null;
   if (liveWs) {
@@ -6256,7 +6293,7 @@ function connectWebSocket() {
       clearNetworkGraceAlert({ patch: false });
       patchNetworkStatusPill();
       scheduleAdaptiveBackupPoll();
-      void measureWsPing(3500);
+      scheduleInitialBaselinePing(450);
       scheduleLiveHeartbeat();
       syncLiveSubscription();
       if (wasReconnect && !document.hidden) {
@@ -6356,7 +6393,7 @@ function startSseFallback() {
       clearNetworkGraceAlert({ patch: false });
       patchNetworkStatusPill();
       scheduleAdaptiveBackupPoll();
-      void measureHttpPing();
+      scheduleInitialBaselinePing(450);
       scheduleLiveHeartbeat();
       if (wasReconnect && !document.hidden) {
         void syncVisibleCockpitState({ reason: "sse_reconnect" });
@@ -11109,7 +11146,6 @@ function render({ skipHistorySync = false } = {}) {
             ${
               state.mobileTopMenuOpen
                 ? `<div class="combo-popover topbar-more-popover" role="menu">
-                    ${renderMobileMoreNetCardMarkup()}
                     <button type="button" class="topbar-more-item" data-action="open-quota">
                       <span class="topbar-more-item-main">${ICONS.gauge}<span>${esc(UI_COPY.session.quotaBtn || "Quota")}</span></span>
                     </button>
@@ -11117,9 +11153,12 @@ function render({ skipHistorySync = false } = {}) {
                       <span class="topbar-more-item-main">${ICONS.shield}<span>${esc(UI_COPY.nav.permissions)}</span></span>
                     </button>
                     ${renderThemeToggleButton({ variant: "menu" })}
+                    <div class="topbar-more-divider"></div>
+                    ${renderMobileMoreNetCardMarkup()}
                     ${
                       state.connectionMode !== "local"
-                        ? `<button type="button" class="topbar-more-item is-danger" data-action="logout">
+                        ? `<div class="topbar-more-divider"></div>
+                          <button type="button" class="topbar-more-item is-danger" data-action="logout">
                             <span class="topbar-more-item-main">${ICONS.logout}<span>${esc(UI_COPY.auth.logout)}</span></span>
                           </button>`
                         : ""
@@ -11589,6 +11628,14 @@ document.addEventListener("click", async (e) => {
   if (action === "toggle-topbar-menu") {
     state.mobileTopMenuOpen = !state.mobileTopMenuOpen;
     render();
+    if (
+      state.mobileTopMenuOpen &&
+      isLiveTransportOpen() &&
+      !state.netStats.probing &&
+      (state.netStats.lastRttMs === null || Date.now() - Number(state.netStats.lastMeasuredAt || 0) > 10000)
+    ) {
+      void measureQuietBaselinePing();
+    }
     return;
   }
 

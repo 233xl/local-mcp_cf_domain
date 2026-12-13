@@ -479,6 +479,30 @@ with sync_playwright() as p:
     page.click('.topbar-actions [data-action="toggle-topbar-menu"]')
     page.wait_for_selector('.topbar-more-popover .topbar-more-net-card', timeout=3000)
     inspect_common(page, "topbar-menu-net-card-375x812")
+    menu_audit = page.evaluate("""() => {
+        const pop = document.querySelector('.topbar-more-popover');
+        const card = pop?.querySelector('.topbar-more-net-card');
+        const quotaBtn = pop?.querySelector('[data-action="open-quota"]');
+        const permsBtn = pop?.querySelector('[data-action="open-perms"]');
+        const themeBtn = pop?.querySelector('[data-action="toggle-theme"]');
+        const logoutBtn = pop?.querySelector('[data-action="logout"]');
+        const probeBtn = card?.querySelector('[data-action="probe-link-rtt"]');
+        const protoEl = card?.querySelector('[data-net-field="proto"]');
+        const follows = (a, b) => Boolean(a && b && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));
+        const probeBg = probeBtn ? getComputedStyle(probeBtn).backgroundColor : '';
+        return {
+            hasGoldProbe: Boolean(probeBtn && probeBtn.classList.contains('btn-gold')),
+            probeBg,
+            orderOk: follows(quotaBtn, card) && follows(permsBtn, card) && follows(themeBtn, card) && (!logoutBtn || follows(card, logoutBtn)),
+            protoClipped: protoEl ? protoEl.scrollWidth > protoEl.clientWidth + 1 : true,
+            cardClipped: card ? card.scrollWidth > card.clientWidth + 1 : true,
+            popClipped: pop ? pop.scrollWidth > pop.clientWidth + 1 : true,
+        };
+    }""")
+    assert not menu_audit["hasGoldProbe"], f"375x812 probe button must not use bright gold primary class: {menu_audit}"
+    assert menu_audit["probeBg"] in ("rgba(0, 0, 0, 0)", "transparent"), f"375x812 probe button should have quiet transparent fill: {menu_audit}"
+    assert menu_audit["orderOk"], f"375x812 telemetry strip must sit below regular actions and above logout: {menu_audit}"
+    assert not menu_audit["protoClipped"] and not menu_audit["cardClipped"] and not menu_audit["popClipped"], f"375x812 ... menu clipped: {menu_audit}"
     page.click('.topbar-actions [data-action="toggle-topbar-menu"]')
     page.wait_for_timeout(40)
     for act in ("open-quota", "open-perms"):
