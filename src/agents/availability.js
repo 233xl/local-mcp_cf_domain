@@ -177,8 +177,10 @@ export function findNvmAndNpmGlobalDirs({ env = process.env, home = os.homedir()
     pushIf(path.join(localAppData, "pnpm"));
   } else {
     pushIf(path.join(home, ".npm-global", "bin"));
-    pushIf("/opt/homebrew/bin");
-    pushIf("/usr/local/bin");
+    if (String(env?.LOCALMCP_DISABLE_SYSTEM_NPM_PROBE || "") !== "1") {
+      pushIf("/opt/homebrew/bin");
+      pushIf("/usr/local/bin");
+    }
     const nvmDir = env?.NVM_DIR || path.join(home, ".nvm");
     const nvmVersions = path.join(nvmDir, "versions", "node");
     if (existsSync(nvmVersions)) {

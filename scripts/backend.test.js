@@ -18292,6 +18292,7 @@ test("Host-embedded agent discovery without global CLI detects MiniMax Design an
     PATH: "",
     Path: "",
     LOCALMCP_DISABLE_EVERYTHING_PROBE: "1",
+    LOCALMCP_DISABLE_SYSTEM_NPM_PROBE: "1",
   };
 
   const resolved = resolveExecutableWithOrigin(["opencode"], [], { env: hostOnlyEnv, home, platform: curPlat });
