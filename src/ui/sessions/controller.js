@@ -803,7 +803,7 @@ export function createSessionController({ config, agentHub, homeDir = os.homedir
     const shared = agentHub?.quotaService;
     if (shared && !fetchFn) {
       shared.setProviders({
-        getProbes: () => snapshotStore.getSnapshot().probes,
+        getProbes: () => (typeof agentHub.probeEngines === "function" ? agentHub.probeEngines() : snapshotStore.getSnapshot().probes),
         getUsageSummaryMap: () => buildQuotaUsageSummaryMap().usageSummaryMap,
         getCodexSnapshotUsage: () =>
           snapshotStore.getSnapshot().sortedList.find((s) => s.engine === "codex" && s.usage?.rateLimits)?.usage || null,
@@ -815,7 +815,7 @@ export function createSessionController({ config, agentHub, homeDir = os.homedir
       homeDir,
       env,
       fetchFn,
-      getProbes: () => snapshotStore.getSnapshot().probes,
+      getProbes: () => (agentHub && typeof agentHub.probeEngines === "function" ? agentHub.probeEngines() : snapshotStore.getSnapshot().probes),
       getUsageSummaryMap: () => buildQuotaUsageSummaryMap().usageSummaryMap,
       getCodexSnapshotUsage: () =>
         snapshotStore.getSnapshot().sortedList.find((s) => s.engine === "codex" && s.usage?.rateLimits)?.usage || null,

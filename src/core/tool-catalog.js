@@ -1,5 +1,6 @@
 import os from "node:os";
 import path from "node:path";
+import { resolveAccioPrimarySkillDir } from "../agents/ecosystem-discovery.js";
 
 export const TOOL_CATALOG = Object.freeze([
   {
@@ -88,13 +89,151 @@ export const TOOL_CATALOG = Object.freeze([
     parentRel: [".config", "opencode"],
     meshTarget: true,
   },
+  {
+    id: "factory",
+    label: "Factory Droid",
+    engine: "factory-droid",
+    skillRel: [".factory", "skills"],
+    parentRel: [".factory"],
+    meshTarget: true,
+  },
+  {
+    id: "openclaw",
+    label: "OpenClaw",
+    engine: "openclaw",
+    skillRel: [".openclaw", "skills"],
+    parentRel: [".openclaw"],
+    meshTarget: true,
+  },
+  {
+    id: "moltbot",
+    label: "Moltbot",
+    engine: "openclaw",
+    skillRel: [".moltbot", "skills"],
+    parentRel: [".moltbot"],
+    meshTarget: true,
+  },
+  {
+    id: "hermes",
+    label: "Hermes",
+    engine: "hermes",
+    skillRel: [".hermes", "skills"],
+    parentRel: [".hermes"],
+    meshTarget: true,
+  },
+  {
+    id: "moonclaw",
+    label: "MoonClaw",
+    engine: "moonclaw",
+    skillRel: [".moonsuite", "products", "moonclaw", "skills"],
+    parentRel: [".moonsuite", "products", "moonclaw"],
+    meshTarget: true,
+  },
+  {
+    id: "accio",
+    label: "Accio",
+    engine: "accio",
+    skillRel: [".accio", "skills"],
+    parentRel: [".accio"],
+    resolveSkillDir: (homedir) => resolveAccioPrimarySkillDir(homedir),
+    meshTarget: true,
+  },
+  {
+    id: "qoder",
+    label: "Qoder",
+    engine: "qoder",
+    skillRel: [".qoder", "skills"],
+    parentRel: [".qoder"],
+    meshTarget: true,
+  },
+  {
+    id: "copaw",
+    label: "CoPaw",
+    engine: "copaw",
+    skillRel: [".copaw", "skills"],
+    parentRel: [".copaw"],
+    meshTarget: true,
+  },
+  {
+    id: "trae",
+    label: "TRAE",
+    engine: "traecli",
+    skillRel: [".trae", "skills"],
+    parentRel: [".trae"],
+    meshTarget: true,
+  },
+  {
+    id: "kiro",
+    label: "Kiro",
+    engine: "kiro",
+    skillRel: [".kiro", "skills"],
+    parentRel: [".kiro"],
+    meshTarget: true,
+  },
+  {
+    id: "cline",
+    label: "Cline",
+    engine: "cline",
+    skillRel: [".cline", "skills"],
+    parentRel: [".cline"],
+    meshTarget: true,
+  },
+  {
+    id: "roo",
+    label: "Roo Code",
+    engine: "roo",
+    skillRel: [".roo", "skills"],
+    parentRel: [".roo"],
+    meshTarget: true,
+  },
+  {
+    id: "kilocode",
+    label: "Kilo Code",
+    engine: "kilo",
+    skillRel: [".kilocode", "skills"],
+    parentRel: [".kilocode"],
+    meshTarget: true,
+  },
+  {
+    id: "openhands",
+    label: "OpenHands",
+    engine: "openhands",
+    skillRel: [".openhands", "skills"],
+    parentRel: [".openhands"],
+    meshTarget: true,
+  },
+  {
+    id: "continue",
+    label: "Continue",
+    skillRel: [".continue", "skills"],
+    parentRel: [".continue"],
+    meshTarget: true,
+  },
+  {
+    id: "copilot",
+    label: "GitHub Copilot",
+    engine: "github-copilot-cli",
+    skillRel: [".copilot", "skills"],
+    parentRel: [".copilot"],
+    meshTarget: true,
+  },
+  {
+    id: "junie",
+    label: "Junie",
+    engine: "junie",
+    skillRel: [".junie", "skills"],
+    parentRel: [".junie"],
+    meshTarget: true,
+  },
 ]);
 
 export function resolveCatalogSkillDir(entry, homedir = os.homedir()) {
+  if (typeof entry.resolveSkillDir === "function") return entry.resolveSkillDir(homedir);
   return path.join(homedir, ...entry.skillRel);
 }
 
 export function resolveCatalogParentDir(entry, homedir = os.homedir()) {
+  if (typeof entry.resolveParentDir === "function") return entry.resolveParentDir(homedir);
   return path.join(homedir, ...entry.parentRel);
 }
 

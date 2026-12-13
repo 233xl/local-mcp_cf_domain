@@ -9,12 +9,21 @@ import { isUuid } from "../../agents/providers/bin-resolve.js";
 import { isPidAlive } from "../../agents/process-utils.js";
 import { sanitizeSensitiveText } from "../../agents/store.js";
 import { buildFastDshIndexEntries } from "../session-index.js";
+import { loadAccioSessionDetail } from "./accio.js";
 import { loadAntigravitySessionDetail } from "./antigravity.js";
 import { loadClaudeSessionDetail } from "./claude.js";
 import { loadCodexSessionDetail } from "./codex.js";
 import { loadDshSessionDetail } from "./dsh.js";
+import {
+  loadEcosystemSessionDetail,
+  loadMoonClawSessionDetail,
+  loadQoderSessionDetail,
+} from "./ecosystem.js";
+import { loadFactorySessionDetail } from "./factory.js";
 import { loadGeminiSessionDetail } from "./gemini.js";
+import { loadHermesSessionDetail } from "./hermes.js";
 import { MAX_SESSIONS_PER_ENGINE, normalizeToolStep } from "./io-cache.js";
+import { loadOpenClawSessionDetail } from "./openclaw.js";
 import { loadOpenCodeSessionDetail } from "./opencode.js";
 import { loadZCodeSessionDetail } from "./zcode.js";
 
@@ -718,5 +727,11 @@ export function loadFullParsedDetailByEngine(
   if (engine === "opencode") return loadOpenCodeSessionDetail(homeDir, sid, existing, { collabCtx, env });
   if (engine === "zcode") return loadZCodeSessionDetail(homeDir, sid, existing, { collabCtx });
   if (engine === "gemini") return loadGeminiSessionDetail(homeDir, sid, existing);
-  return existing ? { ...existing } : null;
+  if (engine === "accio") return loadAccioSessionDetail(homeDir, sid, existing);
+  if (engine === "factory-droid") return loadFactorySessionDetail(homeDir, sid, existing);
+  if (engine === "hermes") return loadHermesSessionDetail(homeDir, sid, existing);
+  if (engine === "openclaw") return loadOpenClawSessionDetail(homeDir, sid, existing, { env });
+  if (engine === "moonclaw") return loadMoonClawSessionDetail(homeDir, sid, existing, { env });
+  if (engine === "qoder") return loadQoderSessionDetail(homeDir, sid, existing);
+  return loadEcosystemSessionDetail(homeDir, engine, sid, existing, { env });
 }

@@ -52,7 +52,27 @@ $skillRels = @(
   '.codeium\windsurf\skills',
   '.zcode\skills',
   '.workbuddy\skills',
-  '.config\opencode\skills'
+  '.config\opencode\skills',
+  '.factory\skills',
+  '.openclaw\skills',
+  '.openclaw\workspace\skills',
+  '.moltbot\skills',
+  '.clawdbot\skills',
+  '.hermes\skills',
+  '.moonsuite\products\moonclaw\skills',
+  '.accio\skills',
+  '.qoder\skills',
+  '.copaw\skills',
+  '.trae\skills',
+  '.trae-cn\skills',
+  '.kiro\skills',
+  '.cline\skills',
+  '.roo\skills',
+  '.kilocode\skills',
+  '.openhands\skills',
+  '.continue\skills',
+  '.copilot\skills',
+  '.junie\skills'
 )
 $managedMarker = '<!-- localmcp-managed:'
 $legacyMeshHeader = 'description: Discover local agents, dispatch a requested task and read its receipt through LocalMCP.'
@@ -121,6 +141,15 @@ if ($homeDir) {
     $full = Join-Path $homeDir $rel
     if (Test-Path -LiteralPath $full -PathType Container) {
       $skillDirs += $full
+    }
+  }
+  $accioAccRoot = Join-Path $homeDir '.accio\accounts'
+  if (Test-Path -LiteralPath $accioAccRoot -PathType Container) {
+    Get-ChildItem -LiteralPath $accioAccRoot -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object {
+      $accSk = Join-Path $_.FullName 'skills'
+      if ((Test-Path -LiteralPath $accSk -PathType Container) -and ($skillDirs -notcontains $accSk)) {
+        $skillDirs += $accSk
+      }
     }
   }
 

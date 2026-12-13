@@ -5,6 +5,7 @@ import { platformLabel } from "./config.js";
 import { resolveRuntimeLocale } from "../ui/copy.js";
 import { resolveActiveShellInfo } from "./shell-resolve.js";
 import { TOOL_CATALOG, resolveCatalogSkillDir } from "./tool-catalog.js";
+import { scanAgentEcosystem } from "../agents/ecosystem-discovery.js";
 
 const SKILLS_CACHE_TTL_MS = 5000;
 const skillsCache = new Map();
@@ -16,11 +17,33 @@ export function invalidateDiscoveryCache() {
 }
 
 export function getStandardSkillCandidates(homedir = os.homedir()) {
-  return TOOL_CATALOG.map((entry) => ({
+  const candidates = TOOL_CATALOG.map((entry) => ({
     id: entry.id,
     label: entry.label,
     dir: resolveCatalogSkillDir(entry, homedir),
   }));
+  const seenDirs = new Set(
+    candidates.map((c) => (process.platform === "win32" ? path.resolve(c.dir).toLowerCase() : path.resolve(c.dir)))
+  );
+  const usedIds = new Set(candidates.map((c) => c.id));
+  try {
+    const eco = scanAgentEcosystem({ home: homedir });
+    for (const sk of eco.dynamicSkills || []) {
+      const resolved = path.resolve(sk.dir);
+      const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+      if (seenDirs.has(key)) continue;
+      seenDirs.add(key);
+      let candId = sk.engine;
+      let idx = 2;
+      while (usedIds.has(candId)) {
+        candId = `${sk.engine}-${idx}`;
+        idx += 1;
+      }
+      usedIds.add(candId);
+      candidates.push({ id: candId, label: sk.label, dir: sk.dir });
+    }
+  } catch {}
+  return candidates;
 }
 
 function meshPointsToPrimary(dir, primary) {

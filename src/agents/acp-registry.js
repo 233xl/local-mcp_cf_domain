@@ -1,8 +1,9 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ACP_PROTOCOL_VERSION, createAcpClient } from "./acp-client.js";
 import { findNvmAndNpmGlobalDirs, resolveExecutableWithOrigin } from "./availability.js";
+import { resolveEcosystemPlatformRoots, scanAgentEcosystem } from "./ecosystem-discovery.js";
 import { buildOpenCodeLocationEnv, discoverOpenCodeLocations } from "./embedded-runtimes.js";
 
 const PLATFORM = os.platform();
@@ -199,13 +200,47 @@ export const ACP_AGENT_CATALOG = Object.freeze([
     engine: "qoder",
     registryId: "qoder",
     label: "Qoder CLI",
-    binNames: ["qoder", "qodercli"],
+    binNames: ["qodercli", "qoder"],
     npmPackages: ["@qoder-ai/qodercli"],
     acpArgs: ["--acp"],
     protocolVersion: ACP_PROTOCOL_VERSION,
     aliases: ["qodercli"],
     coreEngine: false,
     installLink: "https://qoder.com",
+    extraPaths({ home, env, platform }) {
+      const candidates = [
+        path.join(home, ".qoder", "bin", platform === "win32" ? "qodercli.exe" : "qodercli"),
+        path.join(home, ".qoder", "local", "qodercli"),
+      ];
+      try {
+        const eco = scanAgentEcosystem({ platform, home, env });
+        const hit = eco.byEngine.get("qoder");
+        if (hit?.cliExecutable) candidates.push(hit.cliExecutable);
+      } catch {}
+      return candidates;
+    },
+  },
+  {
+    engine: "copaw",
+    registryId: "copaw",
+    label: "CoPaw",
+    binNames: ["copaw"],
+    acpArgs: ["acp"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: ["copaw-agent", "agentscope-copaw"],
+    coreEngine: false,
+    installLink: "https://github.com/agentscope-ai/CoPaw",
+    extraPaths({ home, env, platform }) {
+      const candidates = [path.join(home, ".copaw", "bin", platform === "win32" ? "copaw.exe" : "copaw")];
+      try {
+        const roots = resolveEcosystemPlatformRoots({ platform, home, env });
+        for (const p of [...roots.uvToolDirs, ...roots.pipBinDirs]) {
+          candidates.push(path.join(p, "copaw", platform === "win32" ? "Scripts" : "bin", platform === "win32" ? "copaw.exe" : "copaw"));
+          candidates.push(path.join(p, platform === "win32" ? "copaw.exe" : "copaw"));
+        }
+      } catch {}
+      return candidates;
+    },
   },
   {
     engine: "kiro",
@@ -364,7 +399,7 @@ export const ACP_AGENT_CATALOG = Object.freeze([
     npmPackages: ["droid"],
     acpArgs: ["exec", "--output-format", "acp-daemon"],
     protocolVersion: ACP_PROTOCOL_VERSION,
-    aliases: ["droid"],
+    aliases: ["droid", "factory", "factory-desktop"],
     coreEngine: false,
     env: Object.freeze({
       DROID_DISABLE_AUTO_UPDATE: "true",
@@ -372,6 +407,24 @@ export const ACP_AGENT_CATALOG = Object.freeze([
     }),
     params: Object.freeze({ supportsMcpServers: false }),
     installLink: "https://factory.ai/product/cli",
+    extraPaths({ home, env, platform }) {
+      const candidates = [
+        env?.FACTORY_DROID_BIN || "",
+        path.join(home, ".factory", "bin", platform === "win32" ? "droid.exe" : "droid"),
+      ];
+      try {
+        const eco = scanAgentEcosystem({ platform, home, env });
+        const hit = eco.byEngine.get("factory-droid");
+        if (hit) {
+          for (const exe of hit.executables || []) {
+            if (/^droid(?:\.exe)?$/i.test(path.basename(exe))) {
+              candidates.push(exe);
+            }
+          }
+        }
+      } catch {}
+      return candidates;
+    },
   },
   {
     engine: "fast-agent",
@@ -433,13 +486,112 @@ export const ACP_AGENT_CATALOG = Object.freeze([
   {
     engine: "hermes",
     registryId: "hermes",
-    label: "Hermes",
-    binNames: ["hermes"],
+    label: "Hermes Agent",
+    binNames: ["hermes-acp", "hermes"],
     acpArgs: ["acp"],
     protocolVersion: ACP_PROTOCOL_VERSION,
-    aliases: [],
+    aliases: ["hermes-agent", "hermes-acp", "nous-hermes"],
     coreEngine: false,
     installLink: "https://hermes-agent.nousresearch.com/docs/user-guide/features/acp",
+    resolveAcpArgs({ bin }) {
+      const base = path.basename(String(bin || ""), path.extname(String(bin || ""))).toLowerCase();
+      if (base === "hermes-acp") return [];
+      if (base === "uvx") return ["--from", "hermes-agent", "hermes", "acp"];
+      return ["acp"];
+    },
+    extraPaths({ home, env, platform }) {
+      const candidates = [
+        env?.HERMES_BIN || "",
+        path.join(home, ".hermes", "bin", platform === "win32" ? "hermes-acp.exe" : "hermes-acp"),
+        path.join(home, ".hermes", "bin", platform === "win32" ? "hermes.exe" : "hermes"),
+        path.join(home, ".local", "bin", platform === "win32" ? "hermes-acp.exe" : "hermes-acp"),
+        path.join(home, ".local", "bin", platform === "win32" ? "hermes.exe" : "hermes"),
+      ];
+      try {
+        const roots = resolveEcosystemPlatformRoots({ platform, home, env });
+        const binFolder = platform === "win32" ? "Scripts" : "bin";
+        for (const toolsRoot of roots.uvToolDirs) {
+          for (const pkgName of ["hermes-agent", "hermes"]) {
+            for (const exe of platform === "win32" ? ["hermes-acp.exe", "hermes.exe"] : ["hermes-acp", "hermes"]) {
+              candidates.push(path.join(toolsRoot, pkgName, binFolder, exe));
+            }
+          }
+        }
+        for (const pipDir of roots.pipBinDirs) {
+          for (const exe of platform === "win32" ? ["hermes-acp.exe", "hermes.exe"] : ["hermes-acp", "hermes"]) {
+            candidates.push(path.join(pipDir, exe));
+          }
+        }
+      } catch {}
+      return candidates;
+    },
+    fallbackResolve({ env, home, platform }) {
+      const hasHermesHome =
+        existsSync(path.join(home, ".hermes")) ||
+        resolveEcosystemPlatformRoots({ platform, home, env }).uvToolDirs.some((d) =>
+          existsSync(path.join(d, "hermes-agent"))
+        );
+      if (!hasHermesHome) return null;
+      const uvxHit = resolveExecutableWithOrigin(["uvx"], [], { env, home, platform });
+      if (uvxHit?.path) {
+        return { path: uvxHit.path, onPath: uvxHit.onPath, source: "uvx_fallback" };
+      }
+      return null;
+    },
+  },
+  {
+    engine: "openclaw",
+    registryId: "openclaw",
+    label: "OpenClaw",
+    binNames: ["openclaw", "moltbot", "clawdbot"],
+    npmPackages: ["openclaw", "moltbot", "clawdbot"],
+    acpArgs: ["acp"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: ["moltbot", "clawdbot", "openclaw-acp"],
+    coreEngine: false,
+    env: Object.freeze({
+      OPENCLAW_NO_UPDATE_CHECK: "1",
+    }),
+    installLink: "https://docs.openclaw.ai/cli/acp",
+    extraPaths({ home, env, platform }) {
+      const candidates = [
+        env?.OPENCLAW_BIN || "",
+        path.join(home, ".openclaw", "bin", platform === "win32" ? "openclaw.exe" : "openclaw"),
+        path.join(home, ".moltbot", "bin", platform === "win32" ? "moltbot.exe" : "moltbot"),
+        path.join(home, ".clawdbot", "bin", platform === "win32" ? "clawdbot.exe" : "clawdbot"),
+      ];
+      try {
+        const eco = scanAgentEcosystem({ platform, home, env });
+        const oc = eco.byEngine.get("openclaw");
+        if (oc) candidates.push(...(oc.executables || []));
+      } catch {}
+      return candidates;
+    },
+  },
+  {
+    engine: "moonclaw",
+    registryId: "moonclaw",
+    label: "MoonClaw",
+    binNames: ["moonclaw"],
+    npmPackages: ["moonclaw"],
+    acpArgs: ["acp"],
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    aliases: ["moonsuite", "mooncode", "moonclaw-cli"],
+    coreEngine: false,
+    installLink: "https://github.com/MoonshotAI/moonclaw",
+    extraPaths({ home, env, platform }) {
+      const candidates = [
+        env?.MOONCLAW_BIN || "",
+        path.join(home, ".moonsuite", "bin", platform === "win32" ? "moonclaw.exe" : "moonclaw"),
+        path.join(home, ".moonsuite", "products", "moonclaw", "bin", platform === "win32" ? "moonclaw.exe" : "moonclaw"),
+      ];
+      try {
+        const eco = scanAgentEcosystem({ platform, home, env });
+        const mc = eco.byEngine.get("moonclaw");
+        if (mc) candidates.push(...(mc.executables || []));
+      } catch {}
+      return candidates;
+    },
   },
   {
     engine: "hoplite",
@@ -748,6 +900,15 @@ export function detectAcpAgent(
     }
   }
 
+  if (!resolvedBin && typeof def.fallbackResolve === "function") {
+    const fb = def.fallbackResolve({ env, home, platform });
+    if (fb?.path && existsSync(fb.path)) {
+      resolvedBin = fb.path;
+      onPath = Boolean(fb.onPath);
+      source = fb.source || "fallback";
+    }
+  }
+
   let extraHostEnv = null;
   if (def.engine === "opencode" && source === "host_bundled" && hostId) {
     const locs = discoverOpenCodeLocations({ platform, home, env });
@@ -759,7 +920,11 @@ export function detectAcpAgent(
   }
 
   const acpSupported = Boolean(resolvedBin);
-  const acpArgs = Array.isArray(def.acpArgs) ? [...def.acpArgs] : [];
+  const resolvedArgs =
+    typeof def.resolveAcpArgs === "function"
+      ? def.resolveAcpArgs({ bin: resolvedBin, source, acpArgs: def.acpArgs, home, env, platform })
+      : def.acpArgs;
+  const acpArgs = Array.isArray(resolvedArgs) ? [...resolvedArgs] : [];
   const mergedEnv =
     def.env || extraHostEnv
       ? { ...(def.env || {}), ...(extraHostEnv || {}) }

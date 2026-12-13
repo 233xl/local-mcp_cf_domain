@@ -6567,6 +6567,13 @@ function getEngineFilterItems() {
     "cursor",
     "kimi",
     "qwen-code",
+    "accio",
+    "factory-droid",
+    "openclaw",
+    "hermes",
+    "moonclaw",
+    "qoder",
+    "copaw",
   ];
   const selectedSet = new Set(state.engineFilters);
   const dynamicExtra = Object.keys(counts).filter(

@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { getAcpInstallHint } from "./acp-registry.js";
+import { resolveEcosystemPlatformRoots } from "./ecosystem-discovery.js";
 import {
   discoverOpenCodeLocations,
   findHostBundledExecutables,
@@ -14,6 +15,8 @@ const PLATFORM = os.platform();
 const require = createRequire(import.meta.url);
 const authStatusCache = new Map();
 const everythingCache = new Map();
+const globalBinDirsCache = new Map();
+const GLOBAL_BIN_DIRS_TTL_MS = 5000;
 
 let cachedSqliteModule;
 function getSqliteSync() {
@@ -63,6 +66,21 @@ const OFFICIAL_INSTALL_HINTS = Object.freeze({
   kiro: "请先安装 Kiro 桌面端并打开窗口。",
   kimi: "请先安装 Kimi CLI（如 `npm i -g @moonshot-ai/kimi-code` 或 `curl -LsSf https://code.kimi.com/install.sh | bash`）以启用标准 ACP 调度。",
   "qwen-code": "请先安装 Qwen Code CLI（如 `npm i -g @qwen-code/qwen-code`）以启用标准 ACP 调度。",
+  hermes: "请先安装 Hermes Agent（如 `uv tool install hermes-agent` 或配置 `~/.hermes`）以启用标准 `hermes acp` 调度。",
+  openclaw: "请先安装 OpenClaw / Moltbot（`npm i -g openclaw`）或启动桌面端/本地 Gateway 以启用兼容调度。",
+  moonclaw: "请先安装 MoonClaw / MoonSuite 客户端或启用 `~/.moonsuite/products/moonclaw`。",
+  accio: "请先安装并打开阿里 Accio 桌面端（~/.accio）以启用会话与窗口协同。",
+  copaw: "请先安装 CoPaw 客户端或 `copaw` CLI（~/.copaw）。",
+  "factory-droid": "请先安装 Factory Desktop 或 Factory Droid CLI（droid）。",
+  autoclaw: "请先安装 AutoClaw 桌面端。",
+  qclaw: "请先安装 QClaw 桌面端。",
+  lobsterai: "请先安装 LobsterAI 桌面端。",
+  easyclaw: "请先安装 EasyClaw 桌面端。",
+  maxclaw: "请先安装 MaxClaw 桌面端。",
+  kimiclaw: "请先安装 KimiClaw 桌面端。",
+  arkclaw: "请先安装 ArkClaw 桌面端。",
+  cherrystudio: "请先安装 Cherry Studio 桌面端。",
+  grokbot: "请先安装 Grok Bot 桌面端。",
 });
 
 function readJsonSafe(filePath) {
@@ -136,6 +154,24 @@ export function findExecutableOnPath(baseNames, { env = process.env, platform = 
 }
 
 export function findNvmAndNpmGlobalDirs({ env = process.env, home = os.homedir(), platform = PLATFORM } = {}) {
+  const cacheKey = [
+    platform,
+    path.resolve(String(home || "")),
+    String(env?.LOCALAPPDATA || ""),
+    String(env?.APPDATA || ""),
+    String(env?.NVM_SYMLINK || ""),
+    String(env?.NVM_HOME || ""),
+    String(env?.NPM_CONFIG_PREFIX || ""),
+    String(env?.PNPM_HOME || ""),
+    String(env?.VOLTA_HOME || ""),
+    String(env?.UV_TOOL_DIR || ""),
+    String(env?.LOCALMCP_DISABLE_SYSTEM_NPM_PROBE || ""),
+  ].join("|");
+  const cachedDirs = globalBinDirsCache.get(cacheKey);
+  if (cachedDirs && Date.now() - cachedDirs.at < GLOBAL_BIN_DIRS_TTL_MS) {
+    return cachedDirs.dirs;
+  }
+
   const dirs = [];
   const pushIf = (p) => {
     if (p && !dirs.includes(p)) dirs.push(p);
@@ -195,7 +231,24 @@ export function findNvmAndNpmGlobalDirs({ env = process.env, home = os.homedir()
   }
   pushIf(path.join(home, ".local", "bin"));
   pushIf(path.join(home, ".cargo", "bin"));
-  return dirs.filter((d) => existsSync(d));
+  const ecoRoots = resolveEcosystemPlatformRoots({ env, home, platform });
+  for (const p of ecoRoots.pipBinDirs || []) pushIf(p);
+  for (const toolsRoot of ecoRoots.uvToolDirs || []) {
+    if (!existsSync(toolsRoot)) continue;
+    try {
+      for (const pkg of readdirSync(toolsRoot, { withFileTypes: true })) {
+        if (!pkg.isDirectory()) continue;
+        pushIf(path.join(toolsRoot, pkg.name, platform === "win32" ? "Scripts" : "bin"));
+      }
+    } catch {}
+  }
+  const filtered = dirs.filter((d) => existsSync(d));
+  globalBinDirsCache.set(cacheKey, { at: Date.now(), dirs: filtered });
+  if (globalBinDirsCache.size > 24) {
+    const oldest = globalBinDirsCache.keys().next().value;
+    if (oldest !== undefined) globalBinDirsCache.delete(oldest);
+  }
+  return filtered;
 }
 
 export function findExecutableViaEverything(
@@ -1314,6 +1367,67 @@ export function inspectClaudeAuth({
   return result;
 }
 
+export function inspectHermesAuth({ home = os.homedir(), env = process.env } = {}) {
+  const hermesDir = path.join(home, ".hermes");
+  if (hasNonEmptyString(env?.OPENROUTER_API_KEY) || hasNonEmptyString(env?.OPENAI_API_KEY) || hasNonEmptyString(env?.ANTHROPIC_API_KEY)) {
+    return { loggedIn: true, reason: "env_api_key" };
+  }
+  if (parseDotEnvHasAnyKey(path.join(hermesDir, ".env"), ["OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "HERMES_API_KEY"])) {
+    return { loggedIn: true, reason: "hermes_dotenv" };
+  }
+  const authJson = readJsonSafe(path.join(hermesDir, "auth.json"));
+  if (authJson && typeof authJson === "object" && Object.values(authJson).some((v) => hasCredentialValue(v))) {
+    return { loggedIn: true, reason: "auth_json" };
+  }
+  if (existsSync(path.join(hermesDir, "config.yaml")) || existsSync(path.join(hermesDir, "state.db"))) {
+    return { loggedIn: true, reason: "hermes_configured" };
+  }
+  return { loggedIn: false, reason: "no_credentials" };
+}
+
+export function inspectOpenClawAuth({ home = os.homedir(), env = process.env } = {}) {
+  if (hasNonEmptyString(env?.OPENCLAW_GATEWAY_TOKEN) || hasNonEmptyString(env?.OPENCLAW_API_KEY)) {
+    return { loggedIn: true, reason: "env_token" };
+  }
+  for (const rel of [".openclaw", ".moltbot", ".clawdbot"]) {
+    const base = path.join(home, rel);
+    if (!existsSync(base)) continue;
+    for (const cfgName of ["openclaw.json", "moltbot.json", "clawdbot.json"]) {
+      const cfg = readJsonSafe(path.join(base, cfgName));
+      if (cfg && typeof cfg === "object" && Object.keys(cfg).length > 0) {
+        return { loggedIn: true, reason: cfgName };
+      }
+    }
+    if (existsSync(path.join(base, "agents"))) {
+      return { loggedIn: true, reason: "openclaw_agents_store" };
+    }
+  }
+  return { loggedIn: false, reason: "no_credentials" };
+}
+
+export function inspectFactoryAuth({ home = os.homedir(), env = process.env } = {}) {
+  if (hasNonEmptyString(env?.FACTORY_API_KEY) || hasNonEmptyString(env?.DROID_API_KEY)) {
+    return { loggedIn: true, reason: "env_api_key" };
+  }
+  const facDir = path.join(home, ".factory");
+  for (const rel of ["auth.v2.keyring", "auth.json", "settings.json"]) {
+    if (existsSync(path.join(facDir, rel))) {
+      return { loggedIn: true, reason: rel };
+    }
+  }
+  return { loggedIn: false, reason: "no_credentials" };
+}
+
+export function inspectAccioAuth({ home = os.homedir() } = {}) {
+  const accRoot = path.join(home, ".accio", "accounts");
+  if (!existsSync(accRoot)) return { loggedIn: false, reason: "no_accounts" };
+  try {
+    const dirs = readdirSync(accRoot, { withFileTypes: true }).filter((d) => d.isDirectory());
+    if (dirs.length > 0) return { loggedIn: true, reason: "accio_account_dir" };
+  } catch {}
+  return { loggedIn: false, reason: "no_accounts" };
+}
+
 const LIVE_NATIVE_TRANSPORTS = new Set([
   "agentapi",
   "antigravity_agentapi",
@@ -1321,6 +1435,10 @@ const LIVE_NATIVE_TRANSPORTS = new Set([
   "opencode_http",
   "zcode_inbox",
   "claude_inbox",
+  "ecosystem_inbox",
+  "accio_gateway",
+  "openclaw_gateway",
+  "moonclaw_gateway",
 ]);
 
 const LIVE_NON_CLI_TRANSPORTS = new Set([
@@ -1349,6 +1467,24 @@ const DESKTOP_OPEN_LABELS = Object.freeze({
   gemini: "Gemini",
   kimi: "Kimi",
   "qwen-code": "Qwen Code",
+  accio: "Accio",
+  qoder: "Qoder",
+  copaw: "CoPaw",
+  "factory-droid": "Factory",
+  hermes: "Hermes",
+  openclaw: "OpenClaw",
+  moonclaw: "MoonClaw",
+  autoclaw: "AutoClaw",
+  qclaw: "QClaw",
+  lobsterai: "LobsterAI",
+  easyclaw: "EasyClaw",
+  maxclaw: "MaxClaw",
+  kimiclaw: "KimiClaw",
+  arkclaw: "ArkClaw",
+  traecli: "TRAE",
+  cherrystudio: "Cherry Studio",
+  grokbot: "Grok Bot",
+  kiro: "Kiro",
 });
 
 export function isBlockingAvailabilityIssue(issue) {

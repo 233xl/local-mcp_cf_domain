@@ -3997,9 +3997,9 @@ export function createQuotaService({
     }
   }
 
-  async function getCompactQuotaMap({ maxWaitMs = coldStartWaitMs } = {}) {
+  async function getCompactQuotaMap({ maxWaitMs = coldStartWaitMs, probes = null } = {}) {
     const { overview } = await getOverviewWithinBudget({ maxWaitMs });
-    const probesRaw = probesProvider() || [];
+    const probesRaw = Array.isArray(probes) ? probes : probesProvider() || [];
     const probeMap = new Map(probesRaw.map((p) => [p.engine, p]));
     const out = new Map();
     if (overview && Array.isArray(overview.engines)) {

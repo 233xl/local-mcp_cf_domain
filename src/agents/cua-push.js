@@ -79,6 +79,125 @@ export const DESKTOP_WINDOW_SPECS = Object.freeze({
     chatHotkeys: [],
     newChatHotkeys: [],
   },
+  accio: {
+    appPatterns: [/^accio$/i],
+    titlePatterns: [/\baccio\b/i],
+    projectWindowed: false,
+    chatHotkeys: [],
+    newChatHotkeys: [PLATFORM === "darwin" ? ["cmd", "n"] : ["ctrl", "n"]],
+  },
+  qoder: {
+    appPatterns: [/^qoder$/i],
+    titlePatterns: [/\bqoder\b/i],
+    projectWindowed: true,
+    chatHotkeys: [PLATFORM === "darwin" ? ["cmd", "l"] : ["ctrl", "l"]],
+    newChatHotkeys: [PLATFORM === "darwin" ? ["cmd", "shift", "l"] : ["ctrl", "shift", "l"]],
+  },
+  copaw: {
+    appPatterns: [/^copaw$/i],
+    titlePatterns: [/\bcopaw\b/i],
+    projectWindowed: false,
+    chatHotkeys: [],
+    newChatHotkeys: [],
+  },
+  "factory-droid": {
+    appPatterns: [/^factory(?:-desktop|\s+desktop)?$/i, /^droid$/i],
+    titlePatterns: [/\bfactory\b/i],
+    projectWindowed: false,
+    chatHotkeys: [],
+    newChatHotkeys: [],
+  },
+  openclaw: {
+    appPatterns: [/^openclaw$/i, /^moltbot$/i, /^clawdbot$/i],
+    titlePatterns: [/\b(?:openclaw|moltbot|clawdbot)\b/i],
+    projectWindowed: false,
+    chatHotkeys: [],
+    newChatHotkeys: [],
+  },
+  moonclaw: {
+    appPatterns: [/^moonclaw$/i, /^moonsuite$/i],
+    titlePatterns: [/\b(?:moonclaw|moonsuite)\b/i],
+    projectWindowed: false,
+    chatHotkeys: [],
+    newChatHotkeys: [],
+  },
+  autoclaw: {
+    appPatterns: [/^autoclaw$/i],
+    titlePatterns: [/(?:autoclaw|澳龙)/i],
+    projectWindowed: false,
+    chatHotkeys: [],
+    newChatHotkeys: [],
+  },
+  qclaw: {
+    appPatterns: [/^qclaw$/i],
+    titlePatterns: [/(?:qclaw|腾讯龙虾)/i],
+    projectWindowed: false,
+    chatHotkeys: [],
+    newChatHotkeys: [],
+  },
+  lobsterai: {
+    appPatterns: [/^lobsterai$/i],
+    titlePatterns: [/(?:lobsterai|有道龙虾)/i],
+    projectWindowed: false,
+    chatHotkeys: [],
+    newChatHotkeys: [],
+  },
+  easyclaw: {
+    appPatterns: [/^easyclaw$/i],
+    titlePatterns: [/\beasyclaw\b/i],
+    projectWindowed: false,
+    chatHotkeys: [],
+    newChatHotkeys: [],
+  },
+  maxclaw: {
+    appPatterns: [/^maxclaw$/i],
+    titlePatterns: [/\bmaxclaw\b/i],
+    projectWindowed: false,
+    chatHotkeys: [],
+    newChatHotkeys: [],
+  },
+  kimiclaw: {
+    appPatterns: [/^kimiclaw$/i],
+    titlePatterns: [/\bkimiclaw\b/i],
+    projectWindowed: false,
+    chatHotkeys: [],
+    newChatHotkeys: [],
+  },
+  arkclaw: {
+    appPatterns: [/^arkclaw$/i],
+    titlePatterns: [/\barkclaw\b/i],
+    projectWindowed: false,
+    chatHotkeys: [],
+    newChatHotkeys: [],
+  },
+  traecli: {
+    appPatterns: [/^trae(?:\s+solo)?(?:\s+cn)?$/i],
+    titlePatterns: [/\btrae(?:\s+solo)?(?:\s+cn)?\b/i],
+    projectWindowed: true,
+    chatHotkeys: [PLATFORM === "darwin" ? ["cmd", "l"] : ["ctrl", "l"]],
+    newChatHotkeys: [PLATFORM === "darwin" ? ["cmd", "shift", "l"] : ["ctrl", "shift", "l"]],
+  },
+  cherrystudio: {
+    appPatterns: [/^cherry\s*studio$/i],
+    titlePatterns: [/\bcherry\s*studio\b/i],
+    projectWindowed: false,
+    chatHotkeys: [],
+    newChatHotkeys: [PLATFORM === "darwin" ? ["cmd", "n"] : ["ctrl", "n"]],
+  },
+  grokbot: {
+    appPatterns: [/^grok\s*bot$/i],
+    titlePatterns: [/\bgrok\s*bot\b/i],
+    projectWindowed: false,
+    chatHotkeys: [],
+    newChatHotkeys: [PLATFORM === "darwin" ? ["cmd", "n"] : ["ctrl", "n"]],
+  },
+  kiro: {
+    appPatterns: [/^kiro$/i],
+    titlePatterns: [/\bkiro\b/i],
+    projectWindowed: true,
+    chatHotkeys: [PLATFORM === "darwin" ? ["cmd", "l"] : ["ctrl", "l"]],
+    newChatHotkeys: [PLATFORM === "darwin" ? ["cmd", "shift", "l"] : ["ctrl", "shift", "l"]],
+  },
 });
 
 const BROWSER_APP_RE = /^(?:google\s*chrome|chrome|msedge|microsoft\s*edge|edge|firefox|safari|arc|brave|opera|vivaldi)$/i;
@@ -90,6 +209,8 @@ export function isBrowserAppWindow(win) {
 }
 
 let cachedWindowsSnapshot = { at: 0, client: null, windows: [] };
+let inflightWindowsKey = null;
+let inflightWindowsPromise = null;
 
 function extractPayloadFromCuaResult(raw) {
   if (!raw || typeof raw !== "object") return null;
@@ -156,15 +277,28 @@ export async function listAllDesktopWindows({ cuaClient, force = false } = {}) {
   ) {
     return cachedWindowsSnapshot.windows;
   }
-  try {
-    const raw = await client.callTool("list_windows", { on_screen_only: false }, 5000);
-    if (raw?.isError) return [];
-    const windows = parseWindowRecords(raw);
-    cachedWindowsSnapshot = { at: Date.now(), client, windows };
-    return windows;
-  } catch {
-    return [];
+  if (!force && inflightWindowsPromise && inflightWindowsKey === client) {
+    return await inflightWindowsPromise;
   }
+  const run = (async () => {
+    try {
+      const raw = await client.callTool("list_windows", { on_screen_only: false }, 5000);
+      if (raw?.isError) return [];
+      const windows = parseWindowRecords(raw);
+      cachedWindowsSnapshot = { at: Date.now(), client, windows };
+      return windows;
+    } catch {
+      return [];
+    } finally {
+      if (inflightWindowsPromise === run) {
+        inflightWindowsPromise = null;
+        inflightWindowsKey = null;
+      }
+    }
+  })();
+  inflightWindowsKey = client;
+  inflightWindowsPromise = run;
+  return await run;
 }
 
 export function extractProjectBasename(cwd) {
@@ -208,7 +342,19 @@ export function launchProjectIdeWindow({ executable = "", cwd = "" } = {}) {
 }
 
 export function matchDesktopWindow(engine, windows = [], { cwd = "", strictProjectWindow } = {}) {
-  const spec = DESKTOP_WINDOW_SPECS[String(engine || "").toLowerCase()];
+  const cleanEng = String(engine || "").toLowerCase().trim();
+  const escaped = cleanEng.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const spec =
+    DESKTOP_WINDOW_SPECS[cleanEng] ||
+    (cleanEng
+      ? {
+          appPatterns: [new RegExp(escaped, "i")],
+          titlePatterns: [new RegExp(`\\b${escaped}\\b`, "i")],
+          projectWindowed: false,
+          chatHotkeys: [],
+          newChatHotkeys: [],
+        }
+      : null);
   if (!spec || !Array.isArray(windows) || windows.length === 0) return null;
   const matches = windows.filter((w) => {
     const appName = String(w?.app_name || w?.app || "").trim();

@@ -1,7 +1,9 @@
+import { scanAgentEcosystem } from "../../agents/ecosystem-discovery.js";
 import { discoverAgentProjects } from "../../agents/projects.js";
 import { sanitizeSensitiveText } from "../../agents/store.js";
 import { buildSessionCollaborationContext } from "../collab-nodes.js";
 import { annotateSessionsWithProjects } from "../session-index.js";
+import { scanAccioSessions } from "./accio.js";
 import { scanAntigravitySessions } from "./antigravity.js";
 import { scanClaudeSessions } from "./claude.js";
 import { scanCodexSessions } from "./codex.js";
@@ -14,8 +16,17 @@ import {
   resolveSessionTaskCalibration,
 } from "./controller-helpers.js";
 import { scanDshSessions } from "./dsh.js";
+import {
+  scanClawShellAndDesktopSessions,
+  scanCoPawSessions,
+  scanMoonClawSessions,
+  scanQoderSessions,
+} from "./ecosystem.js";
+import { scanFactorySessions } from "./factory.js";
 import { scanGeminiSessions } from "./gemini.js";
+import { scanHermesSessions } from "./hermes.js";
 import { ACTIVE_MTIME_WINDOW_MS, DAY_MS, MAX_SESSIONS_PER_ENGINE, summarizeTitle } from "./io-cache.js";
+import { scanOpenClawSessions } from "./openclaw.js";
 import { scanOpenCodeSessions } from "./opencode.js";
 import { scanWorkBuddySessions } from "./workbuddy.js";
 import { scanZCodeSessions } from "./zcode.js";
@@ -240,7 +251,24 @@ export function createSnapshotStore({
       ["zcode", disabledSet.has("zcode") ? [] : scanZCodeSessions(homeDir, "")],
       ["workbuddy", disabledSet.has("workbuddy") ? [] : scanWorkBuddySessions(homeDir)],
       ["gemini", disabledSet.has("gemini") ? [] : scanGeminiSessions(homeDir)],
+      ["accio", disabledSet.has("accio") ? [] : scanAccioSessions(homeDir, "")],
+      ["factory-droid", disabledSet.has("factory-droid") ? [] : scanFactorySessions(homeDir, "")],
+      ["hermes", disabledSet.has("hermes") ? [] : scanHermesSessions(homeDir, "")],
+      ["openclaw", disabledSet.has("openclaw") ? [] : scanOpenClawSessions(homeDir, "", { env: agentHub?.env })],
+      ["moonclaw", disabledSet.has("moonclaw") ? [] : scanMoonClawSessions(homeDir, "", { env: agentHub?.env })],
+      ["qoder", disabledSet.has("qoder") ? [] : scanQoderSessions(homeDir, "")],
+      ["copaw", disabledSet.has("copaw") ? [] : scanCoPawSessions(homeDir, "")],
     ];
+    const coveredBucketEngines = new Set(engineBuckets.map(([eng]) => eng));
+    try {
+      const ecoScan = scanAgentEcosystem({ home: homeDir, env: agentHub?.env });
+      for (const ag of ecoScan.agents) {
+        if (coveredBucketEngines.has(ag.engine) || disabledSet.has(ag.engine)) continue;
+        coveredBucketEngines.add(ag.engine);
+        const list = scanClawShellAndDesktopSessions(homeDir, ag.engine, { env: agentHub?.env });
+        if (list.length > 0) engineBuckets.push([ag.engine, list]);
+      }
+    } catch {}
     const truncatedEngines = engineBuckets
       .filter(([, list]) => list.length >= MAX_SESSIONS_PER_ENGINE)
       .map(([eng]) => eng);
@@ -302,7 +330,7 @@ export function createSnapshotStore({
         }
       }
       snapshotCache = {
-        at: now,
+        at: Date.now(),
         disabledSig,
         disabledSet,
         probes,
@@ -318,7 +346,7 @@ export function createSnapshotStore({
     }
 
     snapshotCache = {
-      at: now,
+      at: Date.now(),
       disabledSig,
       disabledSet,
       probes,
@@ -421,7 +449,7 @@ export function createSnapshotStore({
         uiDb.upsertSessions(annotateSessionsWithProjects(touchedTasks, projectsForTouched), { pruneIds: false });
       }
       snapshotCache = {
-        at: now,
+        at: Date.now(),
         disabledSig,
         disabledSet,
         probes,

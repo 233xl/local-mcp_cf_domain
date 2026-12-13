@@ -12,6 +12,7 @@ import {
   findNvmAndNpmGlobalDirs,
   resolveExecutableWithOrigin,
 } from "../availability.js";
+import { scanAgentEcosystem } from "../ecosystem-discovery.js";
 
 export const PLATFORM = os.platform();
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -240,10 +241,31 @@ export function findBundledAppExecutable(engine, { platform = PLATFORM, home = o
       : platform === "darwin"
       ? ["/Applications/OpenCode.app", "/Applications/OpenCode.app/Contents/Resources/bin/opencode"]
       : [],
+    accio: platform === "win32"
+      ? [path.join(localAppData, "Programs", "Accio", "Accio.exe")]
+      : platform === "darwin"
+      ? ["/Applications/Accio.app"]
+      : [],
+    cherrystudio: platform === "win32"
+      ? [path.join(localAppData, "Programs", "Cherry Studio", "Cherry Studio.exe"), path.join(progFiles, "Cherry Studio", "Cherry Studio.exe")]
+      : platform === "darwin"
+      ? ["/Applications/Cherry Studio.app"]
+      : [],
+    grokbot: platform === "win32"
+      ? [path.join(progFiles, "Grok Bot", "Grok Bot.exe"), path.join(localAppData, "Programs", "Grok Bot", "Grok Bot.exe")]
+      : platform === "darwin"
+      ? ["/Applications/Grok Bot.app"]
+      : [],
   };
   for (const p of map[engine] || []) {
     if (p && existsSync(p)) return p;
   }
+  try {
+    const eco = scanAgentEcosystem({ platform, home, env });
+    const hit = eco.byEngine.get(engine);
+    const exe = hit?.desktopExecutable || hit?.executable || "";
+    if (exe && existsSync(exe)) return exe;
+  } catch {}
   return "";
 }
 
@@ -256,6 +278,10 @@ const MAC_STANDALONE_CLI_HINTS = Object.freeze({
   dsh: "先手动打开 DeepSeek Harness.app 或将独立 dsh CLI 加入 PATH",
   workbuddy: "先手动打开 WorkBuddy.app 或安装独立 codebuddy CLI",
   zcode: "先手动打开 ZCode.app 或使用 zcode_inbox 通道",
+  openclaw: "npm i -g openclaw 或先手动打开 OpenClaw.app",
+  hermes: "uv tool install hermes-agent 或配置 ~/.hermes",
+  accio: "先手动打开 Accio.app",
+  "factory-droid": "先安装 Factory Desktop 或 droid CLI",
 });
 
 const QTN_FLAG_USER_APPROVED = 0x0040;
