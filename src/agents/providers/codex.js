@@ -10,7 +10,7 @@ import {
   inspectCodexAuth,
 } from "../availability.js";
 import { pushViaCua } from "../cua-push.js";
-import { normalizeEffortToken } from "../model-catalog.js";
+import { normalizeEffortToken, resolveEngineDispatchDefaults } from "../model-catalog.js";
 import { resolveCliInvocation } from "../process-utils.js";
 import { ensureCodexProjectRegistered } from "../projects.js";
 import {
@@ -254,6 +254,13 @@ export function createCodexAdapter({
       await guardMacAppQuarantine({ engine: "codex", bin, checkQuarantine, allowCuaFallback: false });
       const resolvedCwd = resolveCwdPath(cwd);
       if (resolvedCwd) ensureCodexProjectRegistered(resolvedCwd, effectiveHome, { env: effectiveEnv });
+      const { model: effectiveModel, effort: effectiveEffort } = resolveEngineDispatchDefaults("codex", {
+        model,
+        effort,
+        homeDir: effectiveHome,
+        env: effectiveEnv,
+        allowNativeFallback: true,
+      });
       const wantRpc =
         profile === "rpc" ||
         appServerOption === true ||
@@ -261,7 +268,15 @@ export function createCodexAdapter({
         (await detectAppServerSupport(bin));
       if (wantRpc) {
         try {
-          return await codexRpc.runTurn({ bin, prompt, cwd: resolvedCwd || cwd, model, effort, taskId, store });
+          return await codexRpc.runTurn({
+            bin,
+            prompt,
+            cwd: resolvedCwd || cwd,
+            model: effectiveModel,
+            effort: effectiveEffort,
+            taskId,
+            store,
+          });
         } catch (err) {
           if (profile === "rpc" || appServerOption === true || typeof spawnAppServer === "function") {
             throw err;
@@ -269,8 +284,8 @@ export function createCodexAdapter({
         }
       }
       const args = ["exec", "--json", "--skip-git-repo-check"];
-      if (model) args.push("-m", model);
-      const cleanEffort = normalizeEffortToken(effort);
+      if (effectiveModel) args.push("-m", effectiveModel);
+      const cleanEffort = normalizeEffortToken(effectiveEffort);
       if (cleanEffort) args.push("-c", `model_reasoning_effort=${JSON.stringify(cleanEffort)}`);
       if (resolvedCwd) args.push("-C", resolvedCwd);
       args.push(prompt);

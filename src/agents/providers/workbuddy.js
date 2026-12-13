@@ -8,6 +8,7 @@ import {
   inspectWorkBuddyAuth,
 } from "../availability.js";
 import { pushViaCua } from "../cua-push.js";
+import { resolveEngineDispatchDefaults } from "../model-catalog.js";
 import {
   createBinResolver,
   findBundledAppExecutable,
@@ -141,11 +142,25 @@ export function createWorkBuddyAdapter({
       }
       if (!bin) throw new Error("CodeBuddy CLI is not installed on this machine.");
       await guardMacAppQuarantine({ engine: "workbuddy", bin, checkQuarantine, allowCuaFallback: false });
+      const { model: effectiveModel } = resolveEngineDispatchDefaults("workbuddy", {
+        model,
+        homeDir: effectiveHome,
+        env: effectiveEnv,
+        allowNativeFallback: true,
+      });
       const args = ["-p", "--output-format", "stream-json"];
       if (targetCwd) args.push("--add-dir", targetCwd);
-      if (model) args.push("--model", model);
+      if (effectiveModel) args.push("--model", effectiveModel);
       args.push(prompt);
-      const child = runSpawnCli({ bin, args, cwd: targetCwd || cwd, taskId, store, parseLine: parseCodeBuddyLine });
+      const child = runSpawnCli({
+        bin,
+        args,
+        cwd: targetCwd || cwd,
+        ...(envOverride ? { env: effectiveEnv } : {}),
+        taskId,
+        store,
+        parseLine: parseCodeBuddyLine,
+      });
       return {
         pid: child.pid || null,
         status: "working",

@@ -230,12 +230,20 @@ function attachDefaultReasoningLevel(selection, { builtinDoc, preferredEffort = 
   if (!selection?.providerId || !selection?.modelId) return selection;
   const supported = resolveModelReasoningLevels(builtinDoc, selection.modelId);
   if (supported.length === 0) return selection;
-  const existing = String(selection.options?.reasoningLevel || "").trim();
-  if (existing && supported.includes(existing)) return selection;
   const pref = String(preferredEffort || "").trim().toLowerCase();
   const matchedPref = pref ? supported.find((v) => v.toLowerCase() === pref) : "";
+  if (matchedPref) {
+    return {
+      ...selection,
+      options: {
+        ...(selection.options || {}),
+        reasoningLevel: matchedPref,
+      },
+    };
+  }
+  const existing = String(selection.options?.reasoningLevel || "").trim();
+  if (existing && supported.includes(existing)) return selection;
   const chosen =
-    matchedPref ||
     supported.find((v) => v === "low") ||
     supported.find((v) => v === "medium") ||
     supported.find((v) => v === "enabled") ||

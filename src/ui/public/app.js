@@ -1115,9 +1115,16 @@ function resolveComposerModelState(detail) {
   const showEffort = Boolean(cat?.supportsEffort && efforts.length > 0);
   const rawSavedEff = getSavedEffortPref(eng);
   const curEffort = rawSavedEff && efforts.includes(rawSavedEff) ? rawSavedEff : "";
+  const activeNorm = normalizeModelIdForCatalog(eng, activeModelId).toLowerCase();
+  const matchedModel = activeNorm
+    ? models.find((m) => normalizeModelIdForCatalog(eng, m?.id).toLowerCase() === activeNorm)
+    : null;
   const impliedEff = extractEffortFromModelId(activeModelId);
   const validImpliedEff = impliedEff && efforts.includes(impliedEff) ? impliedEff : "";
-  const catalogDefaultEff = validImpliedEff || (cat?.defaultEffort && efforts.includes(cat.defaultEffort) ? cat.defaultEffort : "");
+  const modelDefaultEff =
+    matchedModel?.defaultEffort && efforts.includes(matchedModel.defaultEffort) ? matchedModel.defaultEffort : "";
+  const catDefaultEff = cat?.defaultEffort && efforts.includes(cat.defaultEffort) ? cat.defaultEffort : "";
+  const catalogDefaultEff = validImpliedEff || modelDefaultEff || catDefaultEff;
   const effectiveEffort = showEffort
     ? curEffort || validImpliedEff || catalogDefaultEff
     : "";
@@ -1142,6 +1149,44 @@ function resolveComposerModelState(detail) {
     effortShort,
     triggerText,
     hasModels,
+  };
+}
+
+function resolveCreateModelState(engine) {
+  const eng = String(engine || "").trim();
+  const cat = resolveEngineCatalog(eng);
+  const models = resolveModelOptionsForEngine(eng);
+  const selectedModel = String(state.createModel || "").trim();
+  const catalogDefault = String(cat?.defaultModel || "").trim();
+  const normalizedCatalogDefault = catalogDefault ? normalizeModelIdForCatalog(eng, catalogDefault) : "";
+  const activeModelId = selectedModel || catalogDefault;
+  const efforts = resolveEffortOptionsForEngine(eng, activeModelId);
+  const showEffort = Boolean(cat?.supportsEffort && efforts.length > 0);
+  const curEffort = state.createEffort && efforts.includes(state.createEffort) ? state.createEffort : "";
+  const activeNorm = normalizeModelIdForCatalog(eng, activeModelId).toLowerCase();
+  const matchedModel = activeNorm
+    ? models.find((m) => normalizeModelIdForCatalog(eng, m?.id).toLowerCase() === activeNorm)
+    : null;
+  const impliedEff = extractEffortFromModelId(activeModelId);
+  const validImpliedEff = impliedEff && efforts.includes(impliedEff) ? impliedEff : "";
+  const modelDefaultEff =
+    matchedModel?.defaultEffort && efforts.includes(matchedModel.defaultEffort) ? matchedModel.defaultEffort : "";
+  const catDefaultEff = cat?.defaultEffort && efforts.includes(cat.defaultEffort) ? cat.defaultEffort : "";
+  const catalogDefaultEff = validImpliedEff || modelDefaultEff || catDefaultEff;
+  const effectiveEffort = showEffort ? curEffort || catalogDefaultEff : "";
+  return {
+    eng,
+    cat,
+    models,
+    selectedModel,
+    catalogDefault,
+    normalizedCatalogDefault,
+    activeModelId,
+    efforts,
+    showEffort,
+    curEffort,
+    catalogDefaultEff,
+    effectiveEffort,
   };
 }
 
@@ -3367,8 +3412,9 @@ function syncCreateModelSelection(engine, { resetFromSaved = true } = {}) {
     state.createEffort = "";
     return;
   }
+  const cat = resolveEngineCatalog(eng);
   const nextModel = resetFromSaved ? getSavedModelPref(eng) : state.createModel;
-  const efforts = resolveEffortOptionsForEngine(eng, nextModel);
+  const efforts = resolveEffortOptionsForEngine(eng, nextModel || cat?.defaultModel || "");
   let nextEffort = resetFromSaved ? getSavedEffortPref(eng) : state.createEffort;
   if (nextEffort && efforts.length > 0 && !efforts.includes(nextEffort)) {
     nextEffort = "";
@@ -6722,6 +6768,7 @@ function renderComboListMarkup(kind) {
       ? cat?.defaultModel || ""
       : state.activeDetail?.usage?.model || cat?.defaultModel || "";
     const normalizedDefaultId = defaultRaw ? normalizeModelIdForCatalog(engine, defaultRaw) : "";
+    const normalizedDefaultLow = normalizedDefaultId.toLowerCase();
     const defaultSub = defaultRaw ? modelDisplayLabel(engine, defaultRaw) : "";
     const baseDefaultLabel = UI_COPY.session.modelDefault || "Default";
     const defaultLabel =
@@ -6734,17 +6781,22 @@ function renderComboListMarkup(kind) {
         label: defaultLabel,
         sub: defaultRaw && defaultRaw !== defaultSub ? defaultRaw : "",
         badge: "",
+        isDefaultMatch: false,
       },
       ...models.map((m) => {
         const pretty = modelDisplayLabel(engine, m.id);
+        const normItemLow = normalizeModelIdForCatalog(engine, m.id).toLowerCase();
         const isEngineDefault = Boolean(
-          defaultRaw && (m.id === defaultRaw || (normalizedDefaultId && m.id === normalizedDefaultId))
+          defaultRaw &&
+            (m.id === defaultRaw ||
+              (normalizedDefaultId && (m.id === normalizedDefaultId || normItemLow === normalizedDefaultLow)))
         );
         return {
           id: m.id,
           label: pretty,
           sub: m.id !== pretty ? m.id : "",
           badge: isEngineDefault ? defaultTag : "",
+          isDefaultMatch: isEngineDefault,
         };
       }),
     ].filter(
@@ -6765,6 +6817,7 @@ function renderComboListMarkup(kind) {
         label: String(UI_COPY.session.modelCustomUse || "Use custom model: {model}").replace("{model}", rawQuery),
         sub: rawQuery,
         badge: "",
+        isDefaultMatch: false,
       });
     }
     const loadingRow =
@@ -6779,7 +6832,7 @@ function renderComboListMarkup(kind) {
       allItems
         .map(
           (it) => `
-          <button type="button" class="combo-item${curVal === it.id ? " is-active" : ""}" data-action="${actionName}" data-model="${esc(it.id)}">
+          <button type="button" class="combo-item${curVal === it.id ? " is-active" : ""}${!curVal && it.isDefaultMatch ? " is-default-match" : ""}" data-action="${actionName}" data-model="${esc(it.id)}"${it.isDefaultMatch ? ' data-default-model="true"' : ""}>
             <div class="combo-item-top">
               <span class="combo-item-name">${esc(it.label)}</span>
               ${
@@ -6797,22 +6850,40 @@ function renderComboListMarkup(kind) {
   }
 
   if (kind === "create-effort") {
-    const engine = state.createEngine;
-    const modelId = state.createModel;
-    const curVal = state.createEffort;
-    const cat = resolveEngineCatalog(engine);
-    const efforts = resolveEffortOptionsForEngine(engine, modelId);
+    const cs = resolveCreateModelState(state.createEngine);
+    const curVal = cs.curEffort;
+    const defaultTag = UI_COPY.session.quotaDefaultTag || "默认";
+    const baseDefaultLabel = effortDisplayLabel("");
+    const defaultEffLabel = cs.catalogDefaultEff
+      ? `${baseDefaultLabel} · ${effortDisplayLabel(cs.catalogDefaultEff)}`
+      : baseDefaultLabel;
     const items = [
-      { id: "", label: effortDisplayLabel(""), sub: cat?.defaultEffort ? effortDisplayLabel(cat.defaultEffort) : "" },
-      ...efforts.map((eff) => ({ id: eff, label: effortDisplayLabel(eff), sub: eff })),
+      {
+        id: "",
+        label: defaultEffLabel,
+        sub: cs.catalogDefaultEff || "",
+        badge: "",
+        isDefaultMatch: false,
+      },
+      ...cs.efforts.map((eff) => ({
+        id: eff,
+        label: effortDisplayLabel(eff),
+        sub: eff,
+        badge: cs.catalogDefaultEff && eff === cs.catalogDefaultEff ? defaultTag : "",
+        isDefaultMatch: Boolean(cs.catalogDefaultEff && eff === cs.catalogDefaultEff),
+      })),
     ];
     return items
       .map(
         (it) => `
-          <button type="button" class="combo-item${curVal === it.id ? " is-active" : ""}" data-action="pick-create-effort" data-effort="${esc(it.id)}">
+          <button type="button" class="combo-item${curVal === it.id ? " is-active" : ""}${!curVal && it.isDefaultMatch ? " is-default-match" : ""}" data-action="pick-create-effort" data-effort="${esc(it.id)}"${it.isDefaultMatch ? ' data-default-effort="true"' : ""}>
             <div class="combo-item-top">
               <span class="combo-item-name">${esc(it.label)}</span>
-              ${it.sub && it.sub !== it.label ? `<span class="combo-item-meta">${esc(it.sub)}</span>` : curVal === it.id ? `<span class="combo-item-meta">ON</span>` : ""}
+              ${
+                it.badge || curVal === it.id || (it.sub && it.sub !== it.label)
+                  ? `<span class="combo-item-meta">${it.badge ? `<span class="combo-item-badge">${esc(it.badge)}</span>` : ""}${it.sub && it.sub !== it.label ? esc(it.sub) : ""}${curVal === it.id ? ICONS.check : ""}</span>`
+                  : ""
+              }
             </div>
           </button>
         `
@@ -10211,10 +10282,8 @@ function patchLiveRegions({ timelineChanged = false, forceTimeline = false, forc
 function renderCreateModelFieldsMarkup() {
   const eng = state.createEngine || "";
   if (!eng) return "";
-  const cat = resolveEngineCatalog(eng);
-  const models = resolveModelOptionsForEngine(eng);
-  const efforts = resolveEffortOptionsForEngine(eng, state.createModel);
-  const showEffort = Boolean(cat?.supportsEffort && efforts.length > 0);
+  const cs = resolveCreateModelState(eng);
+  const { cat, models, showEffort } = cs;
   const baseDefaultLabel = UI_COPY.session.modelDefault || "Default";
   const defaultModelDisplay = cat?.defaultModel ? modelDisplayLabel(eng, cat.defaultModel) : "";
   const modelLabel = state.createModel
@@ -10224,7 +10293,11 @@ function renderCreateModelFieldsMarkup() {
     : defaultModelDisplay && defaultModelDisplay !== baseDefaultLabel
     ? `${baseDefaultLabel} · ${defaultModelDisplay}`
     : baseDefaultLabel;
-  const effLabel = effortDisplayLabel(state.createEffort);
+  const effLabel = cs.curEffort
+    ? effortDisplayLabel(cs.curEffort)
+    : cs.catalogDefaultEff
+    ? `${effortDisplayLabel("")} · ${effortDisplayLabel(cs.catalogDefaultEff)}`
+    : effortDisplayLabel("");
 
   return `
     <div class="create-model-grid${showEffort ? "" : " is-single"}">
@@ -12187,13 +12260,19 @@ document.addEventListener("click", async (e) => {
   }
 
   if (action === "pick-create-model") {
+    const eng = state.createEngine;
     const nextModel = actionEl.dataset.model || "";
     state.createModel = nextModel;
-    setSavedModelPref(state.createEngine, nextModel);
-    const efforts = resolveEffortOptionsForEngine(state.createEngine, nextModel);
+    setSavedModelPref(eng, nextModel);
+    if (eng === "antigravity") {
+      state.createEffort = "";
+      setSavedEffortPref(eng, "");
+    }
+    const cat = resolveEngineCatalog(eng);
+    const efforts = resolveEffortOptionsForEngine(eng, nextModel || cat?.defaultModel || "");
     if (state.createEffort && !efforts.includes(state.createEffort)) {
       state.createEffort = "";
-      setSavedEffortPref(state.createEngine, "");
+      setSavedEffortPref(eng, "");
     }
     state.openCombo = "";
     state.comboQuery = "";
@@ -12202,9 +12281,26 @@ document.addEventListener("click", async (e) => {
   }
 
   if (action === "pick-create-effort") {
+    const eng = state.createEngine;
     const nextEff = actionEl.dataset.effort || "";
-    state.createEffort = nextEff;
-    setSavedEffortPref(state.createEngine, nextEff);
+    if (eng === "antigravity" && nextEff) {
+      const cs = resolveCreateModelState(eng);
+      const normId = normalizeModelIdForCatalog(eng, cs.activeModelId);
+      const baseId = normId.replace(/-(max|xhigh|high|medium|low|none)$/i, "");
+      const sibling = cs.models.find((m) => normalizeModelIdForCatalog(eng, m?.id) === `${baseId}-${nextEff}`);
+      if (sibling) {
+        state.createModel = sibling.id;
+        state.createEffort = "";
+        setSavedModelPref(eng, sibling.id);
+        setSavedEffortPref(eng, "");
+      } else {
+        state.createEffort = nextEff;
+        setSavedEffortPref(eng, nextEff);
+      }
+    } else {
+      state.createEffort = nextEff;
+      setSavedEffortPref(eng, nextEff);
+    }
     state.openCombo = "";
     state.comboQuery = "";
     render();
@@ -13394,7 +13490,7 @@ async function sendSessionPrompt(sid, promptText, { includeComposerExtras = true
   if (!prompt && presets.length === 0 && atts.length === 0 && snips.length === 0) return false;
   const eng = detail.engine || "";
   const model = getSavedModelPref(eng);
-  const effOpts = resolveEffortOptionsForEngine(eng, model);
+  const effOpts = resolveEffortOptionsForEngine(eng, model || detail?.usage?.model || resolveEngineCatalog(eng)?.defaultModel || "");
   const rawEffort = getSavedEffortPref(eng);
   const effort = rawEffort && effOpts.includes(rawEffort) ? rawEffort : "";
 
@@ -13602,7 +13698,7 @@ document.addEventListener("submit", async (e) => {
     const chosenEngine = state.createEngine;
     const chosenCwd = state.createCwd;
     const chosenModel = String(state.createModel || "").trim();
-    const effOpts = resolveEffortOptionsForEngine(chosenEngine, chosenModel);
+    const effOpts = resolveEffortOptionsForEngine(chosenEngine, chosenModel || resolveEngineCatalog(chosenEngine)?.defaultModel || "");
     const effort = state.createEffort && effOpts.includes(state.createEffort) ? state.createEffort : "";
     setSavedModelPref(chosenEngine, chosenModel);
     setSavedEffortPref(chosenEngine, effort);

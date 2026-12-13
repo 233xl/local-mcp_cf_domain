@@ -8,7 +8,7 @@ import {
   inspectClaudeAuth,
 } from "../availability.js";
 import { pushViaCua } from "../cua-push.js";
-import { normalizeEffortToken } from "../model-catalog.js";
+import { normalizeEffortToken, resolveEngineDispatchDefaults } from "../model-catalog.js";
 import { ensureClaudeProjectRegistered } from "../projects.js";
 import {
   deliverEngineInboxMessage,
@@ -221,11 +221,27 @@ export function createClaudeAdapter({
       if (!bin) throw new Error("Claude Code CLI is not installed on this machine.");
       await guardMacAppQuarantine({ engine: "claude", bin, checkQuarantine, allowCuaFallback: false });
       if (normalizedCwd) ensureClaudeProjectRegistered(normalizedCwd, effectiveHome);
+      const { model: effectiveModel, effort: effectiveEffort } = resolveEngineDispatchDefaults("claude", {
+        model,
+        effort,
+        homeDir: effectiveHome,
+        env: effectiveEnv,
+        allowNativeFallback: true,
+      });
       const args = ["-p", prompt, "--output-format", "stream-json", "--verbose"];
-      if (model) args.push("--model", model);
-      const cleanEffort = normalizeEffortToken(effort);
+      if (effectiveModel) args.push("--model", effectiveModel);
+      const cleanEffort = normalizeEffortToken(effectiveEffort);
       if (cleanEffort) args.push("--effort", cleanEffort);
-      const child = runSpawnCli({ bin, args, cwd: normalizedCwd || cwd, taskId, store, parseLine: parseClaudeLine, parseStderr: true });
+      const child = runSpawnCli({
+        bin,
+        args,
+        cwd: normalizedCwd || cwd,
+        ...(envOverride ? { env: effectiveEnv } : {}),
+        taskId,
+        store,
+        parseLine: parseClaudeLine,
+        parseStderr: true,
+      });
       return {
         pid: child.pid || null,
         status: "working",

@@ -815,6 +815,11 @@ button {
   font-weight: 600;
 }
 
+.combo-item.is-default-match:not(.is-active) {
+  box-shadow: inset 2px 0 0 var(--gold);
+  background: rgba(223, 176, 83, 0.08);
+}
+
 .combo-item-top {
   display: flex;
   align-items: center;

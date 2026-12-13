@@ -833,11 +833,19 @@ export function createSessionController({ config, agentHub, homeDir = os.homedir
     return quotaService.getCachedOverview();
   }
 
+  function getEffectiveCatalogEnv() {
+    const cfgEnv = config?.state?.defaultModelEnv;
+    if (cfgEnv && typeof cfgEnv === "object" && Object.keys(cfgEnv).length > 0) {
+      return { ...(env || {}), ...cfgEnv };
+    }
+    return env;
+  }
+
   function getModelsCatalogSync() {
     const snap = snapshotStore.getSnapshot();
     return getEngineModelCatalogSync({
       homeDir,
-      env,
+      env: getEffectiveCatalogEnv(),
       probes: snap.probes,
       acpManager: agentHub.acpManager,
     });
@@ -847,7 +855,7 @@ export function createSessionController({ config, agentHub, homeDir = os.homedir
     const snap = snapshotStore.getSnapshot();
     return await getEngineModelCatalog({
       homeDir,
-      env,
+      env: getEffectiveCatalogEnv(),
       probes: snap.probes,
       acpManager: agentHub.acpManager,
       force: refresh,

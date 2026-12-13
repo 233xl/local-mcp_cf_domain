@@ -10,6 +10,7 @@ import {
   inspectDshAuth,
 } from "../availability.js";
 import { pushViaCua } from "../cua-push.js";
+import { resolveEngineDispatchDefaults } from "../model-catalog.js";
 import { isPidAlive, killProcessTree } from "../process-utils.js";
 import { findMatchingDshWorkspaceId } from "../projects.js";
 import {
@@ -500,7 +501,13 @@ export function createDshAdapter({
     },
     async dispatch({ prompt, cwd, model = "", title = "", foreground = false, taskId, store }) {
       const targetCwd = cwd ? path.resolve(cwd) : "";
-      const cleanModel = String(model || "").trim();
+      const { model: cleanModel } = resolveEngineDispatchDefaults("dsh", {
+        model,
+        homeDir: effectiveHome,
+        env: effectiveEnv,
+        dshHome: resolvedDshHome,
+        allowNativeFallback: true,
+      });
       const server = await probeDshServer();
       if (server) {
         try {
@@ -574,8 +581,9 @@ export function createDshAdapter({
         foregroundVisible: false,
       };
     },
-    async pushMessage({ targetId = "", message, title = "", cwd, foreground = false, taskId, store }) {
+    async pushMessage({ targetId = "", message, title = "", cwd, model = "", foreground = false, taskId, store }) {
       const targetCwd = cwd ? path.resolve(cwd) : "";
+      const cleanModel = String(model || "").trim();
       const server = await probeDshServer();
       if (server) {
         try {
@@ -592,10 +600,14 @@ export function createDshAdapter({
                 const ws = await resolveOrCreateDshWorkspace(server, targetCwd, resolvedDshHome, runFetch);
                 workspaceId = ws.workspaceId;
               }
+              const createReq = {
+                ...(workspaceId ? { workspaceId } : targetCwd ? { cwd: targetCwd } : {}),
+                ...(cleanModel ? { model: cleanModel } : {}),
+              };
               const created = await callDshRpc(
                 server,
                 "session/create",
-                { request: workspaceId ? { workspaceId } : targetCwd ? { cwd: targetCwd } : {} },
+                { request: createReq },
                 runFetch
               );
               sessionId = String(created?.sessionId || "").trim();
@@ -610,6 +622,7 @@ export function createDshAdapter({
                   requestId: randomUUID(),
                   sessionId,
                   mode: "queue",
+                  ...(cleanModel ? { model: cleanModel } : {}),
                   content: [{ type: "text", text: message }],
                   clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
                 },
@@ -657,7 +670,15 @@ export function createDshAdapter({
       });
       if (guard.cuaResult) return guard.cuaResult;
       const canonicalId = findDshSessionCanonicalId(targetId, resolvedDshHome, []);
-      const args = ["--profile", "headless", "--session-id", canonicalId, "--json", message];
+      const args = [
+        "--profile",
+        "headless",
+        "--session-id",
+        canonicalId,
+        ...(cleanModel ? ["--model", cleanModel] : []),
+        "--json",
+        message,
+      ];
       const child = runSpawnCli({ bin, args, cwd, taskId, store, parseLine: parseDshLine });
       return {
         delivered: true,

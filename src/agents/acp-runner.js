@@ -8,6 +8,7 @@ import {
   pickPermissionOption,
 } from "./acp-client.js";
 import { detectAcpAgent, resolveAcpAgentDefinition } from "./acp-registry.js";
+import { normalizeEffortToken, resolveEngineDispatchDefaults } from "./model-catalog.js";
 import { sanitizeSensitiveText } from "./store.js";
 
 const DEFAULT_POOL_IDLE_MS = 5 * 60_000;
@@ -428,11 +429,24 @@ export class AcpTaskManager {
     const baseExactKey = cleanSid ? buildPoolKey({ engine: spec.engine, cwd, sessionId: cleanSid }) : "";
     const exactKey = baseExactKey && envDataHome ? `${baseExactKey}::${normalizePathKey(envDataHome)}` : baseExactKey;
 
+    const def = resolveAcpAgentDefinition(spec.engine);
+    const mergedEnv =
+      def?.env || spec.env || extraEnv
+        ? { ...(def?.env || {}), ...(this.env || {}), ...(spec.env || {}), ...(extraEnv || {}) }
+        : this.env;
+
     if (exactKey && this.clients.has(exactKey)) {
       const existing = this.clients.get(exactKey);
       if (!existing.client.closed && existing.client.initialized) {
         this._clearIdleTimer(existing);
         existing.lastUsedAt = Date.now();
+        await this._applySessionModelAndEffort(existing.client, existing.acpSessionId, {
+          engine: spec.engine,
+          model,
+          effort,
+          isNewSession: false,
+          mergedEnv,
+        });
         return { entry: existing, reused: true, spec };
       }
       this.clients.delete(exactKey);
@@ -444,6 +458,13 @@ export class AcpTaskManager {
         if (existing.engine === spec.engine && existing.acpSessionId === cleanSid && !existing.client.closed) {
           this._clearIdleTimer(existing);
           existing.lastUsedAt = Date.now();
+          await this._applySessionModelAndEffort(existing.client, existing.acpSessionId, {
+            engine: spec.engine,
+            model,
+            effort,
+            isNewSession: false,
+            mergedEnv,
+          });
           return { entry: existing, reused: true, spec };
         }
         if (existing.client.closed) {
@@ -451,12 +472,6 @@ export class AcpTaskManager {
         }
       }
     }
-
-    const def = resolveAcpAgentDefinition(spec.engine);
-    const mergedEnv =
-      def?.env || spec.env || extraEnv
-        ? { ...(def?.env || {}), ...(this.env || {}), ...(spec.env || {}), ...(extraEnv || {}) }
-        : this.env;
     const client = this.clientFactory({
       command: spec.bin,
       args: spec.args,
@@ -549,9 +564,48 @@ export class AcpTaskManager {
       }
     }
 
-    const sessionState = client._sessions?.get?.(effectiveSessionId);
+    await this._applySessionModelAndEffort(client, effectiveSessionId, {
+      engine: spec.engine,
+      model,
+      effort,
+      isNewSession: !cleanSid,
+      mergedEnv,
+    });
+
+    entry.acpSessionId = effectiveSessionId;
+    entry.key = buildPoolKey({ engine: spec.engine, cwd, sessionId: effectiveSessionId });
+    this.clients.set(entry.key, entry);
+
+    return { entry, reused: false, spec };
+  }
+
+  async _applySessionModelAndEffort(client, sessionId, { engine = "", model = "", effort = "", isNewSession = false, mergedEnv = null } = {}) {
+    if (!client || !sessionId) return;
+    const sessionState = client._sessions?.get?.(sessionId);
     const configOpts = Array.isArray(sessionState?.configOptions) ? sessionState.configOptions : [];
-    const cleanModel = String(model || "").trim();
+    const envForDefaults = { ...(mergedEnv || this.env || {}), ...(this.config?.state?.defaultModelEnv || {}) };
+    const resolved = isNewSession
+      ? resolveEngineDispatchDefaults(engine, {
+          model,
+          effort,
+          homeDir: this.homeDir,
+          env: envForDefaults,
+          allowNativeFallback: true,
+        })
+      : engine === "antigravity" && (String(model || "").trim() || String(effort || "").trim())
+      ? resolveEngineDispatchDefaults("antigravity", {
+          model,
+          effort,
+          homeDir: this.homeDir,
+          env: envForDefaults,
+          allowNativeFallback: Boolean(String(effort || "").trim()),
+        })
+      : {
+          model: String(model || "").trim(),
+          effort: normalizeEffortToken(effort),
+        };
+
+    const cleanModel = String(resolved.model || "").trim();
     if (cleanModel) {
       const modelOpt = configOpts.find((o) => {
         const key = String(o?.category || o?.id || "").toLowerCase();
@@ -559,39 +613,33 @@ export class AcpTaskManager {
       });
       if (modelOpt && typeof client.setConfigOption === "function") {
         try {
-          await client.setConfigOption(effectiveSessionId, modelOpt.id, cleanModel);
+          await client.setConfigOption(sessionId, modelOpt.id, cleanModel);
         } catch (err) {
           console.warn(`[AcpManager] Failed to set model '${cleanModel}':`, err instanceof Error ? err.message : String(err));
         }
       } else if (typeof client._sendRequest === "function" && sessionState?.models) {
         try {
-          await client._sendRequest("session/set_model", { sessionId: effectiveSessionId, modelId: cleanModel });
+          await client._sendRequest("session/set_model", { sessionId, modelId: cleanModel });
         } catch (err) {
           console.warn(`[AcpManager] session/set_model '${cleanModel}' failed:`, err instanceof Error ? err.message : String(err));
         }
       }
     }
 
-    const cleanEffort = String(effort || "").trim().toLowerCase();
-    if (cleanEffort && cleanEffort !== "auto" && cleanEffort !== "default") {
+    const cleanEffort = normalizeEffortToken(resolved.effort);
+    if (cleanEffort) {
       const effOpt = configOpts.find((o) => {
         const key = String(o?.category || o?.id || "").toLowerCase();
         return key === "thought_level" || key === "reasoning_effort" || key === "effort";
       });
       if (effOpt && typeof client.setConfigOption === "function") {
         try {
-          await client.setConfigOption(effectiveSessionId, effOpt.id, cleanEffort);
+          await client.setConfigOption(sessionId, effOpt.id, cleanEffort);
         } catch (err) {
           console.warn(`[AcpManager] Failed to set effort '${cleanEffort}':`, err instanceof Error ? err.message : String(err));
         }
       }
     }
-
-    entry.acpSessionId = effectiveSessionId;
-    entry.key = buildPoolKey({ engine: spec.engine, cwd, sessionId: effectiveSessionId });
-    this.clients.set(entry.key, entry);
-
-    return { entry, reused: false, spec };
   }
 
   _buildTimelineSnapshot(run) {
@@ -1255,6 +1303,8 @@ export function createAcpProvider({ def, env = process.env, homeDir = os.homedir
       cwd,
       sessionId = "",
       modeId = "",
+      model = "",
+      effort = "",
       policyMode = "default",
       acpCommand = "",
       acpArgs = [],
@@ -1269,6 +1319,8 @@ export function createAcpProvider({ def, env = process.env, homeDir = os.homedir
         cwd,
         sessionId,
         modeId,
+        model,
+        effort,
         policyMode,
         acpCommand,
         acpArgs,

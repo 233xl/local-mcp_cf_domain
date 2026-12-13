@@ -9,6 +9,11 @@ import {
 } from "../availability.js";
 import { pushViaCua } from "../cua-push.js";
 import {
+  normalizeEffortToken,
+  resolveEngineDefaultEffortOverride,
+  resolveEngineDefaultModelOverride,
+} from "../model-catalog.js";
+import {
   deliverZCodeInboxMessage,
   listArmedZCodeSessions,
   readArmedZCodeSession,
@@ -240,12 +245,14 @@ export function createZCodeAdapter({
       await guardMacAppQuarantine({ engine: "zcode", bin, checkQuarantine, allowCuaFallback: false });
       const desktopExe = typeof findBinOverride === "function" ? "" : findBundledAppExecutable("zcode", { home: effectiveHome, env: effectiveEnv });
       const useAppServer = typeof spawnCliOverride !== "function" && supportsZCodeAppServer(bin);
+      const effectiveModel = String(model || "").trim() || resolveEngineDefaultModelOverride("zcode", effectiveEnv);
+      const effectiveEffort = normalizeEffortToken(effort) || resolveEngineDefaultEffortOverride("zcode", effectiveEnv);
       const cliRuntime = prepareZCodeCliRuntime({
         bin,
         home: effectiveHome,
         baseEnv: effectiveEnv,
-        model,
-        preferredEffort: effort,
+        model: effectiveModel,
+        preferredEffort: effectiveEffort,
         preferNativeAccountAuth: useAppServer,
         skipOverlay: typeof findBinOverride === "function" && !homeDirOverride && !envOverride,
       });
@@ -285,7 +292,7 @@ export function createZCodeAdapter({
       if (!headless && (desktopExe || winState.get().detected)) {
         args.push("--surface", "desktop");
       }
-      if (model && !cliRuntime.usesConfigModelSelection) args.push("--model", model);
+      if (effectiveModel && !cliRuntime.usesConfigModelSelection) args.push("--model", effectiveModel);
       args.push("-p", prompt);
       const child = runSpawnCli({
         bin,

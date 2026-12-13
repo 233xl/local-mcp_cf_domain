@@ -17,6 +17,10 @@ import {
 } from "./availability.js";
 import { detectAcpAgent, enrichProbeWithAcp, getAcpAgentAliasMap } from "./acp-registry.js";
 import { AcpTaskManager, parsePermissionReplyMessage } from "./acp-runner.js";
+import {
+  resolveEngineDefaultEffortOverride,
+  resolveEngineDefaultModelOverride,
+} from "./model-catalog.js";
 import { readTaskLogTail } from "./task-log.js";
 import {
   WORKFLOW_PRESETS,
@@ -320,10 +324,11 @@ export class AgentHub {
     this.homeDir = homeDir || os.homedir();
     this.env = env || process.env;
     this.config = config;
+    const effectiveEnv = this._getEffectiveEnv();
     this.acpManager = new AcpTaskManager({
       hub: this,
       config,
-      env: this.env,
+      env: effectiveEnv,
       homeDir: this.homeDir,
       ...(acpClientFactory ? { clientFactory: acpClientFactory } : {}),
     });
@@ -344,7 +349,7 @@ export class AgentHub {
     this.providers =
       providers ||
       createDefaultProviders({
-        env: this.env,
+        env: effectiveEnv,
         homeDir: this.homeDir,
         acpManager: this.acpManager,
         onApprovalRequired: handleProviderApproval,
@@ -420,6 +425,14 @@ export class AgentHub {
       if (res?.ok) return res;
     }
     return acpRes;
+  }
+
+  _getEffectiveEnv() {
+    const cfgEnv = this.config?.state?.defaultModelEnv;
+    if (cfgEnv && typeof cfgEnv === "object" && Object.keys(cfgEnv).length > 0) {
+      return { ...(this.env || {}), ...cfgEnv };
+    }
+    return this.env || process.env;
   }
 
   async close() {
@@ -2510,6 +2523,12 @@ export class AgentHub {
         remoteStopSupported: useAcpNew ? true : resolvedEngine !== "antigravity",
       });
 
+      const dispatchEnv = this._getEffectiveEnv();
+      const effectiveDispatchModel =
+        String(model || "").trim() || resolveEngineDefaultModelOverride(resolvedEngine, dispatchEnv);
+      const effectiveDispatchEffort =
+        String(effort || "").trim() || resolveEngineDefaultEffortOverride(resolvedEngine, dispatchEnv);
+
       try {
         if (useAcpNew) {
           task =
@@ -2519,8 +2538,8 @@ export class AgentHub {
               prompt,
               cwd: task.cwd,
               modeId: mode || "",
-              model,
-              effort,
+              model: effectiveDispatchModel,
+              effort: effectiveDispatchEffort,
               policyMode: profile && profile !== "acp" ? profile : "default",
             })) || task;
           transport = "acp";
@@ -2531,9 +2550,10 @@ export class AgentHub {
             cwd: task.cwd,
             strictProjectWindow,
             title: task.title,
-            model,
-            effort,
+            model: effectiveDispatchModel,
+            effort: effectiveDispatchEffort,
             profile,
+            mode,
             headless: Boolean(headless),
             taskId: task.taskId,
             store: this.store,

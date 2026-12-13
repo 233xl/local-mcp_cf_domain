@@ -1,7 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 
-import { normalizeEffortToken } from "../model-catalog.js";
+import { normalizeEffortToken, resolveEngineDispatchDefaults } from "../model-catalog.js";
 import { ensureCodexProjectRegistered } from "../projects.js";
 import { sanitizeSensitiveText } from "../store.js";
 import { createTaskDiskLogger } from "../task-log.js";
@@ -382,14 +382,24 @@ export function createCodexAppServerPool({
       ensureCodexProjectRegistered(cleanCwd, homeDir, { env });
     }
     const entry = await acquireClient({ bin, cwd: cleanCwd });
-    const cleanEffort = normalizeEffortToken(effort);
     const cleanThreadId = String(threadId || "").trim();
+    const resolvedDefaults = cleanThreadId
+      ? { model: String(model || "").trim(), effort: normalizeEffortToken(effort) }
+      : resolveEngineDispatchDefaults("codex", {
+          model,
+          effort,
+          homeDir,
+          env,
+          allowNativeFallback: true,
+        });
+    const effectiveModel = resolvedDefaults.model;
+    const cleanEffort = normalizeEffortToken(resolvedDefaults.effort);
 
     let resolvedThreadId = cleanThreadId;
     if (!resolvedThreadId) {
       const started = await entry.rpc.request("thread/start", {
         cwd: cleanCwd,
-        ...(model ? { model } : {}),
+        ...(effectiveModel ? { model: effectiveModel } : {}),
         approvalPolicy: "on-request",
       });
       resolvedThreadId = String(started?.thread?.id || "").trim();
@@ -486,7 +496,7 @@ export function createCodexAppServerPool({
       const turnRes = await entry.rpc.request("turn/start", {
         threadId: resolvedThreadId,
         input: [{ type: "text", text: prompt }],
-        ...(model ? { model } : {}),
+        ...(effectiveModel ? { model: effectiveModel } : {}),
         ...(cleanEffort ? { effort: cleanEffort } : {}),
         cwd: cleanCwd,
       });

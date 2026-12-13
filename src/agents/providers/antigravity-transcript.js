@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { childEnvironment } from "../../core/config.js";
-import { mapEffortForAgy } from "../model-catalog.js";
+import { mapEffortForAgy, resolveAntigravityModelAndEffort } from "../model-catalog.js";
 import { isPidAlive } from "../process-utils.js";
 import { sanitizeSensitiveText } from "../store.js";
 import { UUID_FIND_RE } from "./bin-resolve.js";
@@ -451,14 +451,18 @@ export function buildAgyArgs({ prompt, model = "", effort = "", profile = "", mo
     : ["accept-edits", "plan"].includes(profile)
     ? profile
     : "accept-edits";
+  const resolved = model
+    ? resolveAntigravityModelAndEffort({ model, effort, allowDefaultFallback: false })
+    : { slugModel: "", effort: mapEffortForAgy(effort) };
+  const effectiveModel = resolved.slugModel || (String(model || "").trim() && !/^MODEL_[A-Z0-9_]+$/i.test(String(model).trim()) ? String(model).trim() : "");
+  const effectiveEffort = resolved.effort || mapEffortForAgy(effort);
   const args = ["--output-format", "stream-json", "--mode", resolvedMode];
   if (resolvedMode !== "plan") {
     args.push("--dangerously-skip-permissions");
   }
   if (cwd && !conversationId) args.push("--add-dir", cwd);
-  if (model) args.push("--model", model);
-  const agyEffort = mapEffortForAgy(effort);
-  if (agyEffort) args.push("--effort", agyEffort);
+  if (effectiveModel) args.push("--model", effectiveModel);
+  if (effectiveEffort) args.push("--effort", effectiveEffort);
   if (conversationId) args.push("--conversation", conversationId);
   args.push("-p", prompt);
   return args;

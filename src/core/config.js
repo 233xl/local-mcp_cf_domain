@@ -220,6 +220,26 @@ export function createRuntimeConfig({ cwd = process.cwd(), env = process.env, co
     return new Set(source.map((item) => item.trim()).filter(Boolean));
   };
 
+  const DEFAULT_MODEL_ENV_KEY_RE =
+    /^(?:(?:LOCALMCP_)?DEFAULT_AGENT_(?:MODELS|EFFORTS)|(?:LOCALMCP_)?[A-Z0-9_]+_DEFAULT_(?:MODEL|EFFORT))$/;
+
+  const extractDefaultModelEnv = (primarySource, fallbackSource = {}) => {
+    const out = {};
+    const mergedKeys = new Set([
+      ...Object.keys(fallbackSource || {}),
+      ...Object.keys(primarySource || {}),
+    ]);
+    for (const key of mergedKeys) {
+      if (!DEFAULT_MODEL_ENV_KEY_RE.test(key)) continue;
+      const val = Object.prototype.hasOwnProperty.call(primarySource || {}, key)
+        ? primarySource[key]
+        : fallbackSource?.[key];
+      const clean = String(val ?? "").trim();
+      if (clean) out[key] = clean;
+    }
+    return out;
+  };
+
   const rawInstanceId = String(env.LOCALMCP_INSTANCE_ID || "").trim();
   const instanceId = rawInstanceId && rawInstanceId !== "default" ? rawInstanceId : "";
   const deviceIdentity = resolveOrCreateDeviceId({ artifactDir, platform, instanceId });
@@ -283,6 +303,7 @@ export function createRuntimeConfig({ cwd = process.cwd(), env = process.env, co
     maxDirectoryEntries: Number(env.MAX_DIRECTORY_ENTRIES ?? 500),
     commandTimeoutMs: Number(env.COMMAND_TIMEOUT_MS ?? 15000),
     safeExecutables: parseSafeExecutables(env.SAFE_EXECUTABLES),
+    defaultModelEnv: extractDefaultModelEnv(env),
   };
 
   let lastEnvMtimeMs = -1;
@@ -354,6 +375,7 @@ export function createRuntimeConfig({ cwd = process.cwd(), env = process.env, co
       if (pick("SAFE_EXECUTABLES")) {
         state.safeExecutables = parseSafeExecutables(pick("SAFE_EXECUTABLES"));
       }
+      state.defaultModelEnv = extractDefaultModelEnv(parsed, env);
       state.configGeneration += 1;
       if (prevSecret !== state.secretKey || prevPin !== state.controlPin) {
         for (const listener of secretRotatedListeners) {

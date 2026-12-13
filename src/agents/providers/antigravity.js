@@ -12,6 +12,10 @@ import {
   findExecutableOnPath,
 } from "../availability.js";
 import { pushViaCua } from "../cua-push.js";
+import {
+  fetchAgyHubModelConfigsCached,
+  resolveAntigravityModelAndEffort,
+} from "../model-catalog.js";
 import { isPidAlive, killProcessTree } from "../process-utils.js";
 import {
   readAntigravityWorkspaceMap,
@@ -187,6 +191,7 @@ export function createAntigravityAdapter({
   findActiveHub: findActiveHubOverride,
   brainDir: brainDirOverride,
   homeDir: homeDirOverride,
+  env: envOverride,
   execAgentApi: execAgentApiOverride,
   fetchImpl: fetchOverride,
   spawnCli: spawnCliOverride,
@@ -195,16 +200,59 @@ export function createAntigravityAdapter({
   missingTranscriptGraceMs = DEFAULT_MISSING_TRANSCRIPT_GRACE_MS,
   cuaClient,
   checkQuarantine,
+  hubConfigs: hubConfigsOverride = null,
+  agyModels: agyModelsOverride = null,
+  resolveLiveHubCatalog = typeof findActiveHubOverride !== "function" && typeof fetchOverride !== "function",
 } = {}) {
   const winState = createWindowProbeState("antigravity", { cuaClient });
   const getNow = typeof nowOverride === "function" ? nowOverride : () => Date.now();
   const runFetch = typeof fetchOverride === "function" ? fetchOverride : fetch;
   const resolvedHomeDir = homeDirOverride || os.homedir();
+  const effectiveEnv = envOverride || process.env;
   const resolveDaemonDir = () => resolveAntigravityDaemonDir(resolvedHomeDir);
   const resolveBrainDir = () => brainDirOverride || resolveAntigravityBrainDir(resolvedHomeDir);
   const findActiveHub = () =>
     typeof findActiveHubOverride === "function" ? findActiveHubOverride() : findActiveAntigravityHub(resolveDaemonDir());
   const runSpawnCli = typeof spawnCliOverride === "function" ? spawnCliOverride : spawnAsyncCli;
+
+  const resolveModelForCall = async ({ model = "", effort = "", activeHub = null, allowDefaultFallback = true } = {}) => {
+    let resolved = resolveAntigravityModelAndEffort({
+      model,
+      effort,
+      homeDir: resolvedHomeDir,
+      env: effectiveEnv,
+      hubConfigs: hubConfigsOverride,
+      agyModels: agyModelsOverride,
+      allowDefaultFallback,
+    });
+    const isShortAlias = ["pro", "flash", "flash_lite"].includes(String(resolved.slugModel || "").toLowerCase());
+    const needsHubEnrich =
+      Boolean(activeHub) &&
+      Boolean(resolveLiveHubCatalog) &&
+      !hubConfigsOverride &&
+      ((!resolved.slugModel && !resolved.enumModel && allowDefaultFallback) ||
+        (Boolean(resolved.enumModel) && !resolved.slugModel) ||
+        (Boolean(resolved.slugModel) && !resolved.enumModel && !isShortAlias));
+    if (needsHubEnrich) {
+      const liveHubConfigs = await fetchAgyHubModelConfigsCached(resolvedHomeDir, {
+        hub: activeHub,
+        fetchImpl: runFetch,
+        timeoutMs: 1500,
+      }).catch(() => null);
+      if (liveHubConfigs) {
+        resolved = resolveAntigravityModelAndEffort({
+          model,
+          effort,
+          homeDir: resolvedHomeDir,
+          env: effectiveEnv,
+          hubConfigs: liveHubConfigs,
+          agyModels: agyModelsOverride,
+          allowDefaultFallback,
+        });
+      }
+    }
+    return resolved;
+  };
 
   const findLsExe = () => {
     if (typeof findLsExeOverride === "function") return findLsExeOverride();
@@ -472,27 +520,34 @@ export function createAntigravityAdapter({
       const activeHub = findActiveHub();
       const agentApiReady = Boolean(lsExe && activeHub);
       const agyCli = findAgyCli();
+      const resolvedModel = await resolveModelForCall({
+        model,
+        effort,
+        activeHub,
+        allowDefaultFallback: true,
+      });
 
       const startProjectScopedForeground = async () => {
         if (cwd && activeHub) {
           const resolvedDir = resolveCwdPath(cwd);
           const agyUri = toAntigravityWorkspaceUri(resolvedDir);
           const stdUri = toStandardFileUri(resolvedDir);
-          const rawModel = String(model || "").trim();
           const projectId = resolveAntigravityProjectId(resolvedDir, resolvedHomeDir);
 
           // Tier 1: Antigravity 2.0 official ConversationService/CreateConversation (binds projectId + model atomically).
-          if (projectId) {
+          // When only an unmapped MODEL_PLACEHOLDER_* enum is known without a readable slug, route to Tier 2 so the exact enum is honored.
+          if (projectId && (resolvedModel.slugModel || !resolvedModel.enumModel)) {
             try {
+              const createPayload = {
+                projectId,
+                title: title || "MCP Agent Task",
+                ...(resolvedModel.slugModel ? { model: resolvedModel.slugModel } : {}),
+                prompt: [{ text: prompt }],
+              };
               const convRes = await callConversationRpc(
                 activeHub,
                 "CreateConversation",
-                {
-                  projectId,
-                  title: title || "MCP Agent Task",
-                  model: rawModel || "pro",
-                  prompt: [{ text: prompt }],
-                },
+                createPayload,
                 20_000
               );
               const convId = String(convRes?.conversation?.id || "").trim();
@@ -514,14 +569,12 @@ export function createAntigravityAdapter({
             }
           }
 
-          // Tier 2: Legacy StartCascade + SendUserCascadeMessage only when a valid MODEL_* planModel is available.
+          // Tier 2: Legacy StartCascade + SendUserCascadeMessage when a valid MODEL_* planModel is available (including bidirectional slug -> enum mapping).
           // Never send bare SendUserCascadeMessage without plannerConfig.planModel because it returns async HTTP 200
           // and then fails executor construction 1ms later with "plan model not specified".
-          const enumPlanModel = /^MODEL_[A-Z0-9_]+$/.test(rawModel)
-            ? rawModel
-            : !rawModel
-            ? readAntigravityDefaultPlanModel(resolvedHomeDir)
-            : "";
+          const enumPlanModel =
+            resolvedModel.enumModel ||
+            (!String(model || "").trim() ? readAntigravityDefaultPlanModel(resolvedHomeDir) : "");
 
           if (enumPlanModel) {
             try {
@@ -556,17 +609,14 @@ export function createAntigravityAdapter({
                   );
                 } catch {
                   try {
-                    await runAgentApi(
-                      [
-                        "send-message",
-                        `--title=${title || "MCP Agent Task"}`,
-                        "--as-user",
-                        `--model=${rawModel || "pro"}`,
-                        cascadeId,
-                        prompt,
-                      ],
-                      20_000
-                    );
+                    const fallbackSendArgs = [
+                      "send-message",
+                      `--title=${title || "MCP Agent Task"}`,
+                      "--as-user",
+                    ];
+                    if (resolvedModel.slugModel) fallbackSendArgs.push(`--model=${resolvedModel.slugModel}`);
+                    fallbackSendArgs.push(cascadeId, prompt);
+                    await runAgentApi(fallbackSendArgs, 20_000);
                   } catch {
                     await runAgentApi(
                       ["send-message", `--title=${title || "MCP Agent Task"}`, cascadeId, prompt],
@@ -592,7 +642,7 @@ export function createAntigravityAdapter({
         }
 
         const args = ["new-conversation", `--title=${title || "MCP Agent Task"}`];
-        if (model) args.push(`--model=${model}`);
+        if (resolvedModel.slugModel) args.push(`--model=${resolvedModel.slugModel}`);
         if (profile) args.push(`--profile=${profile}`);
         args.push(prompt);
         const { stdout, stderr } = await runAgentApi(args, 25_000);
@@ -622,7 +672,14 @@ export function createAntigravityAdapter({
       if (agyCli && taskId && store) {
         await guardMacAppQuarantine({ engine: "antigravity", bin: agyCli, checkQuarantine, allowCuaFallback: false });
         const targetCwd = cwd || process.cwd();
-        const args = buildAgyArgs({ prompt, model, effort, profile, mode, cwd: targetCwd });
+        const args = buildAgyArgs({
+          prompt,
+          model: resolvedModel.slugModel,
+          effort: resolvedModel.effort,
+          profile,
+          mode,
+          cwd: targetCwd,
+        });
         const child = runSpawnCli({
           bin: agyCli,
           args,
@@ -837,15 +894,25 @@ export function createAntigravityAdapter({
       }
 
       const baseline = captureTranscriptBaseline(cleanTargetId, resolveBrainDir(), getNow());
-      const agentApiReady = Boolean(findLsExe() && findActiveHub());
+      const activeHub = findActiveHub();
+      const agentApiReady = Boolean(findLsExe() && activeHub);
       const agyCli = findAgyCli();
+      const hasExplicitModelOrEffort = Boolean(String(model || "").trim() || String(effort || "").trim());
+      const resolvedFollowUp = hasExplicitModelOrEffort
+        ? await resolveModelForCall({
+            model,
+            effort,
+            activeHub,
+            allowDefaultFallback: Boolean(String(effort || "").trim()),
+          })
+        : { slugModel: "", effort: "" };
 
       const sendViaAgentApi = async () => {
         const cleanTitle = title || "External Notification";
         const wantAsUser = asUser !== false;
         if (wantAsUser) {
           const asUserArgs = ["send-message", `--title=${cleanTitle}`, "--as-user"];
-          if (model) asUserArgs.push(`--model=${model}`);
+          if (resolvedFollowUp.slugModel) asUserArgs.push(`--model=${resolvedFollowUp.slugModel}`);
           asUserArgs.push(cleanTargetId, message);
           try {
             const { stdout, stderr } = await runAgentApi(asUserArgs, 20_000);
@@ -909,7 +976,12 @@ export function createAntigravityAdapter({
         });
         if (guard.cuaResult) return guard.cuaResult;
         const payload = title ? `[${title}]\n${message}` : message;
-        const args = buildAgyArgs({ prompt: payload, model, effort, conversationId: cleanTargetId });
+        const args = buildAgyArgs({
+          prompt: payload,
+          model: resolvedFollowUp.slugModel,
+          effort: resolvedFollowUp.effort,
+          conversationId: cleanTargetId,
+        });
         const child = runSpawnCli({
           bin: agyCli,
           args,

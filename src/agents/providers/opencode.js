@@ -12,6 +12,7 @@ import {
   buildOpenCodeLocationEnv,
   discoverOpenCodeLocations,
 } from "../embedded-runtimes.js";
+import { resolveEngineDispatchDefaults } from "../model-catalog.js";
 import { findOpenCodeSessionContext } from "../../ui/sessions/opencode.js";
 import { sanitizeSensitiveText } from "../store.js";
 import {
@@ -294,13 +295,20 @@ export function createOpenCodeAdapter({
     resolveSessionCwd(sessionId) {
       return findOpenCodeSessionContext(effectiveHome, sessionId, { env: effectiveEnv, platform: PLATFORM })?.cwd || "";
     },
-    async dispatch({ prompt, cwd, model = "", title = "", profile = "", foreground = false, taskId, store, bin: binOverride = "", env: envOverride = null }) {
+    async dispatch({ prompt, cwd, model = "", effort = "", title = "", profile = "", foreground = false, taskId, store, bin: binOverride = "", env: envOverride = null }) {
       const targetCwd = resolveCwdPath(cwd);
       const binRes = resolveOpenCodeBin();
       const targetBin = binOverride || binRes.path;
       const hostEnvOverrides = envOverride ? { ...envOverride } : resolveHostLocationEnv(binRes);
       const hasEnvOverrides = Object.keys(hostEnvOverrides).length > 0;
       const effectiveRunEnv = hasEnvOverrides ? { ...effectiveEnv, ...hostEnvOverrides } : effectiveEnv;
+      const { model: effectiveModel } = resolveEngineDispatchDefaults("opencode", {
+        model,
+        effort,
+        homeDir: effectiveHome,
+        env: effectiveRunEnv,
+        allowNativeFallback: true,
+      });
 
       let activeUrl = rpcRuntime.getManagedUrl(hasEnvOverrides ? hostEnvOverrides : null) || (hasEnvOverrides ? "" : await probeServerUrl());
       if (!foreground && !activeUrl && targetBin && (manageServerOption === true || profile === "rpc" || typeof spawnServer === "function" || (!hasMockTransport && typeof findBinOverride !== "function" && manageServerOption !== false))) {
@@ -325,7 +333,7 @@ export function createOpenCodeAdapter({
             prompt,
             title,
             cwd: targetCwd,
-            model,
+            model: effectiveModel,
             taskId,
             store,
             bin: targetBin,
@@ -337,8 +345,8 @@ export function createOpenCodeAdapter({
         }
       }
       const ocModelObj =
-        model && model.includes("/")
-          ? { providerID: model.split("/")[0], modelID: model.split("/").slice(1).join("/") }
+        effectiveModel && effectiveModel.includes("/")
+          ? { providerID: effectiveModel.split("/")[0], modelID: effectiveModel.split("/").slice(1).join("/") }
           : undefined;
       if (!foreground && activeUrl) {
         try {
@@ -396,7 +404,7 @@ export function createOpenCodeAdapter({
       }
       await guardMacAppQuarantine({ engine: "opencode", bin: targetBin, checkQuarantine, allowCuaFallback: false });
       const args = ["run", "--format", "json"];
-      if (model) args.push("-m", model);
+      if (effectiveModel) args.push("-m", effectiveModel);
       args.push(prompt);
       const child = runSpawnCli({
         bin: targetBin,

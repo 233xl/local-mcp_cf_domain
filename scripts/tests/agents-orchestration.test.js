@@ -4608,7 +4608,7 @@ test("Antigravity CreateConversation binds v2 projectId, populates planModel fal
     },
   });
 
-  // 2. Registered project uses ConversationService/CreateConversation with default model "pro" and skips StartCascade.
+  // 2. Registered project uses ConversationService/CreateConversation without hardcoded "pro" fallback and skips StartCascade.
   const v2Res = await adapter.dispatch({ prompt: "Run v2 task", cwd: projGit, title: "V2 Git Task" });
   assert.equal(v2Res.sessionId, createdConvId);
   assert.equal(v2Res.projectId, gitProjectId);
@@ -4619,7 +4619,6 @@ test("Antigravity CreateConversation binds v2 projectId, populates planModel fal
   assert.deepEqual(rpcCalls[0].body, {
     projectId: gitProjectId,
     title: "V2 Git Task",
-    model: "pro",
     prompt: [{ text: "Run v2 task" }],
   });
 

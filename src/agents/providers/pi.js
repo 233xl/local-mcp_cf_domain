@@ -7,6 +7,7 @@ import {
   evaluateEngineAvailability,
   inspectPiAuth,
 } from "../availability.js";
+import { normalizeEffortToken, resolveEngineDispatchDefaults } from "../model-catalog.js";
 import { sanitizeSensitiveText } from "../store.js";
 import { createTaskDiskLogger } from "../task-log.js";
 import { createBinResolver, guardMacAppQuarantine, resolveCwdPath } from "./bin-resolve.js";
@@ -228,13 +229,28 @@ export function createPiAdapter({
     }
   }
 
-  async function acquireSession({ bin, cwd, sessionId = "", model = "" } = {}) {
+  async function acquireSession({ bin, cwd, sessionId = "", model = "", effort = "" } = {}) {
     if (closing) throw new Error("Pi RPC provider is closed.");
     const cleanSid = String(sessionId || "").trim();
+    const cleanModel = String(model || "").trim();
+    const cleanEffort = normalizeEffortToken(effort);
     const key = cleanSid ? `sid:${cleanSid}` : `cwd:${cwd}`;
     const existing = sessions.get(key);
     if (existing && !existing.rpc.closed) {
       clearIdleTimer(existing);
+      if (cleanModel && existing.lastModel !== cleanModel) {
+        const slashIdx = cleanModel.indexOf("/");
+        const setModelCmd =
+          slashIdx > 0
+            ? { type: "set_model", provider: cleanModel.slice(0, slashIdx), modelId: cleanModel.slice(slashIdx + 1) }
+            : { type: "set_model", modelId: cleanModel };
+        await existing.rpc.command(setModelCmd, 5000).catch(() => {});
+        existing.lastModel = cleanModel;
+      }
+      if (cleanEffort && existing.lastEffort !== cleanEffort) {
+        await existing.rpc.command({ type: "set_thinking_level", level: cleanEffort }, 5000).catch(() => {});
+        existing.lastEffort = cleanEffort;
+      }
       return existing;
     }
     if (existing) {
@@ -246,14 +262,19 @@ export function createPiAdapter({
     if (cleanSid) {
       args.push("--session", cleanSid);
     }
-    if (model) {
-      args.push("--model", model);
+    if (cleanModel) {
+      args.push("--model", cleanModel);
+    }
+    if (cleanEffort) {
+      args.push("--thinking", cleanEffort);
     }
 
     const entry = {
       key,
       cwd,
       sessionId: cleanSid,
+      lastModel: cleanModel,
+      lastEffort: cleanEffort,
       isStreaming: false,
       idleTimer: null,
       activeRun: null,
@@ -342,12 +363,19 @@ export function createPiAdapter({
       });
       return applyAvailabilityToProbe(baseProbe, availability);
     },
-    async dispatch({ prompt, cwd, model = "", taskId, store } = {}) {
+    async dispatch({ prompt, cwd, model = "", effort = "", taskId, store } = {}) {
       const bin = findBin();
       if (!bin) throw new Error("Pi CLI is not installed on this machine.");
       await guardMacAppQuarantine({ engine: "pi", bin, checkQuarantine, allowCuaFallback: false });
       const resolvedCwd = resolveCwdPath(cwd) || effectiveHome;
-      const entry = await acquireSession({ bin, cwd: resolvedCwd, model });
+      const { model: effectiveModel, effort: effectiveEffort } = resolveEngineDispatchDefaults("pi", {
+        model,
+        effort,
+        homeDir: effectiveHome,
+        env: effectiveEnv,
+        allowNativeFallback: true,
+      });
+      const entry = await acquireSession({ bin, cwd: resolvedCwd, model: effectiveModel, effort: effectiveEffort });
 
       const diskLogger =
         taskId && store
@@ -409,12 +437,12 @@ export function createPiAdapter({
         foregroundVisible: false,
       };
     },
-    async pushMessage({ targetId = "", message, cwd, model = "", taskId, store } = {}) {
+    async pushMessage({ targetId = "", message, cwd, model = "", effort = "", taskId, store } = {}) {
       const bin = findBin();
       if (!bin) throw new Error("Pi CLI is not installed on this machine.");
       await guardMacAppQuarantine({ engine: "pi", bin, checkQuarantine, allowCuaFallback: false });
       const resolvedCwd = resolveCwdPath(cwd) || effectiveHome;
-      const entry = await acquireSession({ bin, cwd: resolvedCwd, sessionId: targetId, model });
+      const entry = await acquireSession({ bin, cwd: resolvedCwd, sessionId: targetId, model, effort });
 
       const diskLogger =
         taskId && store

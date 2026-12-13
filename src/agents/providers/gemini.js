@@ -8,6 +8,7 @@ import {
   inspectGeminiAuth,
 } from "../availability.js";
 import { pushViaCua } from "../cua-push.js";
+import { resolveEngineDispatchDefaults } from "../model-catalog.js";
 import {
   createBinResolver,
   guardMacAppQuarantine,
@@ -131,9 +132,24 @@ export function createGeminiCliAdapter({
       }
       if (!bin) throw new Error("Gemini CLI is not installed on this machine.");
       await guardMacAppQuarantine({ engine: "gemini", bin, checkQuarantine, allowCuaFallback: false });
+      const { model: effectiveModel } = resolveEngineDispatchDefaults("gemini", {
+        model,
+        homeDir: effectiveHome,
+        env: effectiveEnv,
+        allowNativeFallback: true,
+      });
       const args = ["-p", prompt, "--output-format", "json"];
-      if (model) args.push("-m", model);
-      const child = runSpawnCli({ bin, args, cwd: normalizedCwd || cwd, taskId, store, parseLine: parseGeminiLine, wholeDocument: true });
+      if (effectiveModel) args.push("-m", effectiveModel);
+      const child = runSpawnCli({
+        bin,
+        args,
+        cwd: normalizedCwd || cwd,
+        ...(envOverride ? { env: effectiveEnv } : {}),
+        taskId,
+        store,
+        parseLine: parseGeminiLine,
+        wholeDocument: true,
+      });
       return {
         pid: child.pid || null,
         status: "working",

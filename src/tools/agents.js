@@ -133,6 +133,7 @@ export function createAgentTools({ config, auth, agentHub }) {
           interrupt: { type: "boolean" },
           title: { type: "string" },
           model: { type: "string" },
+          effort: { type: "string" },
           profile: { type: "string" },
           preset: { type: "string", enum: ["handoff", "advisor", "committee"] },
           as_user: { type: "boolean" },
