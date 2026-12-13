@@ -378,6 +378,184 @@ export async function verifyWindowsDetachedSurvival() {
   }
 }
 
+export async function verifyWindowsUpdaterRelaunchStub() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "localmcp-e2e-ps51-relaunch-"));
+  const ps51 = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+
+  try {
+    const stubExe = path.join(tmpDir, "LocalMCP.exe");
+    const setupStubExe = path.join(tmpDir, "setup-stub.exe");
+    const outFile = path.join(tmpDir, "relaunch-out.txt");
+    const csStub = [
+      "using System;",
+      "using System.IO;",
+      "using System.Text;",
+      "public static class Program {",
+      "  [STAThread]",
+      "  public static int Main(string[] args) {",
+      "    foreach (var a in args) {",
+      "      if (a == \"--smoke-test\") { Console.WriteLine(\"MCP_DESKTOP_SMOKE_OK:{\\\"stub\\\":true}\"); return 0; }",
+      "    }",
+      "    var f = Environment.GetEnvironmentVariable(\"__MCP_TEST_STUB_OUT\");",
+      "    if (!string.IsNullOrEmpty(f)) {",
+      "      var lines = new string[args.Length + 1];",
+      "      lines[0] = System.Diagnostics.Process.GetCurrentProcess().Id.ToString();",
+      "      for (int i = 0; i < args.Length; i++) lines[i + 1] = args[i];",
+      "      File.WriteAllLines(f, lines, new UTF8Encoding(false));",
+      "    }",
+      "    return 0;",
+      "  }",
+      "}",
+    ].join("\r\n");
+    const compileStub = (code, outPath) => {
+      const b64 = Buffer.from(code, "utf8").toString("base64");
+      execFileSync(
+        ps51,
+        [
+          "-NoLogo",
+          "-NoProfile",
+          "-NonInteractive",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-Command",
+          `$c=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}'));Add-Type -TypeDefinition $c -OutputAssembly '${outPath.replace(/'/g, "''")}' -OutputType WindowsApplication`,
+        ],
+        { windowsHide: true, timeout: 30000 }
+      );
+    };
+    compileStub(csStub, stubExe);
+    compileStub("using System; public static class S { public static int Main() { return 0; } }", setupStubExe);
+    const stubBytes = fs.readFileSync(stubExe);
+
+    const cleanEnv = (extra) => {
+      const e = { ...process.env, ...extra };
+      delete e.__MCP_UPD_SKIP_RELAUNCH;
+      delete e.__MCP_UPD_VBS;
+      delete e.ELECTRON_RUN_AS_NODE;
+      return e;
+    };
+    const readOut = async (f) => {
+      const deadline = Date.now() + 8000;
+      while (Date.now() < deadline) {
+        if (fs.existsSync(f)) {
+          const raw = fs.readFileSync(f, "utf8").trim();
+          if (raw) {
+            const ls = raw.split(/\r?\n/);
+            return { pid: Number(ls[0]), args: ls.slice(1) };
+          }
+        }
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      throw new Error(`Timed out waiting for relaunch output ${f}`);
+    };
+
+    const targetArgs = ["--hot-relaunch", "--show-window", "--reconnect-once"];
+
+    // 1. buildWindowsSilentUpdateScript (no skip)
+    const sApp = path.join(tmpDir, "SApp", "Programs", "LocalMCP");
+    const sData = path.join(tmpDir, "SData");
+    fs.mkdirSync(sApp, { recursive: true });
+    fs.mkdirSync(sData, { recursive: true });
+    fs.writeFileSync(path.join(sApp, "LocalMCP.exe"), stubBytes);
+    const sScript = path.join(tmpDir, "s.ps1");
+    fs.writeFileSync(sScript, "\uFEFF" + hotUpdater.buildWindowsSilentUpdateScript() + "\r\n", "utf8");
+    execFileSync(ps51, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", sScript], {
+      windowsHide: true,
+      timeout: 30000,
+      env: cleanEnv({
+        LOCALAPPDATA: path.join(tmpDir, "SApp"),
+        __MCP_UPD_PID: "0",
+        __MCP_UPD_INSTALLER: setupStubExe,
+        __MCP_UPD_TARGET_EXE: path.join(sApp, "LocalMCP.exe"),
+        __MCP_UPD_DATA_DIR: sData,
+        __MCP_UPD_VERSION: "9.9.9",
+        __MCP_UPD_ARGS_JSON: JSON.stringify(targetArgs),
+        __MCP_TEST_STUB_OUT: outFile,
+      }),
+    });
+    const rSilent = await readOut(outFile);
+    assert.deepEqual(rSilent.args, targetArgs);
+    assert.match(fs.readFileSync(path.join(sData, ".mcp-logs", "win-updater.log"), "utf8"), new RegExp(`\\[relaunch\\] launched pid=${rSilent.pid}\\b`));
+    fs.rmSync(outFile, { force: true });
+
+    // 2. buildWindowsFastSwapScript (no skip)
+    const fParent = path.join(tmpDir, "FApp", "Programs");
+    const fLive = path.join(fParent, "LocalMCP");
+    const fStage = path.join(fParent, ".LocalMCP-stage-1");
+    const fData = path.join(tmpDir, "FData");
+    fs.mkdirSync(path.join(fLive, "resources", "app", "desktop"), { recursive: true });
+    fs.writeFileSync(path.join(fLive, "LocalMCP.exe"), stubBytes);
+    fs.writeFileSync(path.join(fLive, "resources", "app", "package.json"), JSON.stringify({ version: "0.2.8" }));
+    fs.writeFileSync(path.join(fLive, "resources", "app", "desktop", "main.cjs"), "// old");
+    fs.mkdirSync(path.join(fStage, "resources", "app", "desktop"), { recursive: true });
+    fs.writeFileSync(path.join(fStage, "LocalMCP.exe"), stubBytes);
+    fs.writeFileSync(path.join(fStage, "resources", "app", "package.json"), JSON.stringify({ version: "9.9.9" }));
+    fs.writeFileSync(path.join(fStage, "resources", "app", "desktop", "main.cjs"), "// new");
+    const fScript = path.join(tmpDir, "f.ps1");
+    fs.writeFileSync(fScript, "\uFEFF" + hotUpdater.buildWindowsFastSwapScript() + "\r\n", "utf8");
+    execFileSync(ps51, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", fScript], {
+      windowsHide: true,
+      timeout: 30000,
+      env: cleanEnv({
+        LOCALAPPDATA: path.join(tmpDir, "FApp"),
+        __MCP_UPD_PID: "0",
+        __MCP_UPD_SWAP_MODE: "installed_zip",
+        __MCP_UPD_STAGED_DIR: fStage,
+        __MCP_UPD_INSTALL_DIR: fLive,
+        __MCP_UPD_DATA_DIR: fData,
+        __MCP_UPD_VERSION: "9.9.9",
+        __MCP_UPD_SILENT: "1",
+        __MCP_UPD_SKIP_SHELL_INTEGRATION: "1",
+        __MCP_UPD_ARGS_JSON: JSON.stringify(targetArgs),
+        __MCP_TEST_STUB_OUT: outFile,
+      }),
+    });
+    const rFast = await readOut(outFile);
+    assert.deepEqual(rFast.args, targetArgs);
+    assert.match(fs.readFileSync(path.join(fData, ".mcp-logs", "win-updater.log"), "utf8"), new RegExp(`\\[fast-swap\\]\\[relaunch\\] launched pid=${rFast.pid}\\b`));
+    fs.rmSync(outFile, { force: true });
+
+    // 3. buildWindowsPortableUpdateScript (no skip)
+    const pDir = path.join(tmpDir, "PApp");
+    fs.mkdirSync(path.join(pDir, "resources", "app", "desktop"), { recursive: true });
+    fs.mkdirSync(path.join(pDir, "data"), { recursive: true });
+    fs.writeFileSync(path.join(pDir, "portable.flag"), "portable=1\n");
+    fs.writeFileSync(path.join(pDir, "LocalMCP.exe"), stubBytes);
+    fs.writeFileSync(path.join(pDir, "resources", "app", "package.json"), JSON.stringify({ version: "0.2.8" }));
+    const pStage = path.join(tmpDir, "p-stage");
+    fs.mkdirSync(path.join(pStage, "resources", "app", "desktop"), { recursive: true });
+    fs.writeFileSync(path.join(pStage, "LocalMCP.exe"), stubBytes);
+    fs.writeFileSync(path.join(pStage, "resources", "app", "package.json"), JSON.stringify({ version: "9.9.9" }));
+    fs.writeFileSync(path.join(pStage, "resources", "app", "desktop", "main.cjs"), "// port");
+    const pZip = path.join(tmpDir, "p.zip");
+    execFileSync(
+      ps51,
+      ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `Compress-Archive -Path '${pStage.replace(/'/g, "''")}\\*' -DestinationPath '${pZip.replace(/'/g, "''")}' -Force`],
+      { windowsHide: true, timeout: 30000 }
+    );
+    const pScript = path.join(tmpDir, "p.ps1");
+    fs.writeFileSync(pScript, "\uFEFF" + hotUpdater.buildWindowsPortableUpdateScript() + "\r\n", "utf8");
+    execFileSync(ps51, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", pScript], {
+      windowsHide: true,
+      timeout: 30000,
+      env: cleanEnv({
+        __MCP_UPD_PID: "0",
+        __MCP_UPD_ZIP: pZip,
+        __MCP_UPD_INSTALL_DIR: pDir,
+        __MCP_UPD_VERSION: "9.9.9",
+        __MCP_UPD_ARGS_JSON: JSON.stringify(targetArgs),
+        __MCP_TEST_STUB_OUT: outFile,
+      }),
+    });
+    const rPort = await readOut(outFile);
+    assert.deepEqual(rPort.args, targetArgs);
+    assert.match(fs.readFileSync(path.join(pDir, "data", ".mcp-logs", "win-updater.log"), "utf8"), new RegExp(`\\[portable\\]\\[relaunch\\] launched pid=${rPort.pid}\\b`));
+    console.log("[verify-e2e] OK all 3 Windows updater scripts passed PS 5.1 multi-arg relaunch without skip");
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3 }); } catch {}
+  }
+}
+
 export function verifyWindowsPortableUpdate(zipPath, expectedVersion) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "localmcp-e2e-portable-"));
   const installDir = path.join(tmpDir, "LocalMCP Portable");
@@ -607,6 +785,7 @@ async function main() {
   }
   if (opts.platform === "win32") {
     await verifyWindowsDetachedSurvival();
+    await verifyWindowsUpdaterRelaunchStub();
     verifyLegacyHotUpdateCleanupSafety(opts.appDir);
     if (opts.portableZip) {
       verifyWindowsPortableUpdate(opts.portableZip, expectedVersion);

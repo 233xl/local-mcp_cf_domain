@@ -445,7 +445,7 @@ async function ensureEmbeddedEverythingServer({ artifactDir, allowedRoots }) {
           "-ExecutionPolicy",
           "Bypass",
           "-Command",
-          "$argList = $env:__MCP_EV_ARGS | ConvertFrom-Json; Start-Process -FilePath $env:__MCP_EV_EXE -ArgumentList $argList -WorkingDirectory $env:__MCP_EV_DIR -WindowStyle Hidden",
+          buildEverythingLaunchPsCommand(),
         ],
         {
           timeout: 6000,
@@ -1464,6 +1464,29 @@ export async function fastSearchCandidateFiles({
     ),
     unreadableFiles: raw.unreadableFiles || 0,
   };
+}
+
+export function buildEverythingLaunchPsCommand() {
+  return [
+    "$raw = $env:__MCP_EV_ARGS | ConvertFrom-Json -ErrorAction Stop;",
+    "$q = New-Object 'System.Collections.Generic.Queue[object]';",
+    "if ($null -ne $raw) { $q.Enqueue($raw) };",
+    "$l = New-Object 'System.Collections.Generic.List[string]';",
+    "while ($q.Count -gt 0) {",
+    "  $x = $q.Dequeue();",
+    "  if ($null -eq $x) { continue };",
+    "  if ($x -is [string]) {",
+    "    if ($x -eq '') { $l.Add('\"\"') }",
+    "    elseif ($x -match '[\\s\"]') {",
+    "      $esc = [regex]::Replace([regex]::Replace($x, '(\\\\*)\"', '$1$1\\\"'), '(\\\\+)$', '$1$1');",
+    "      $l.Add('\"' + $esc + '\"')",
+    "    } else { $l.Add($x) }",
+    "  } elseif ($x -is [System.Collections.IEnumerable]) {",
+    "    foreach ($s in $x) { if ($null -ne $s) { $q.Enqueue($s) } }",
+    "  } else { $l.Add([string]$x) }",
+    "};",
+    "if ($l.Count -gt 0) { Start-Process -FilePath $env:__MCP_EV_EXE -ArgumentList ($l.ToArray() -join ' ') -WorkingDirectory $env:__MCP_EV_DIR -WindowStyle Hidden }",
+  ].join(" ");
 }
 
 export function warmFastSearchIndex({ artifactDir = "", allowedRoots = [] } = {}) {

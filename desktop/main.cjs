@@ -170,6 +170,14 @@ if (IS_SMOKE_TEST) {
     FIXED_INSTANCE_LABEL = slot.slotName;
     HAS_INSTANCE_SLOT_LOCK = true;
   }
+} else if (String(process.env.LOCAL_MCP_DATA_DIR || "").trim()) {
+  const customDataDir = path.resolve(String(process.env.LOCAL_MCP_DATA_DIR).trim());
+  FIXED_USER_DATA_DIR = customDataDir;
+  FIXED_DATA_DIR_OVERRIDE = customDataDir;
+  fs.mkdirSync(FIXED_USER_DATA_DIR, { recursive: true });
+} else if (IS_PORTABLE_MODE) {
+  FIXED_USER_DATA_DIR = path.join(EXE_DIR, "data");
+  fs.mkdirSync(FIXED_USER_DATA_DIR, { recursive: true });
 }
 app.setPath("userData", FIXED_USER_DATA_DIR);
 const STARTUP_PERF = applyChromiumStartupSwitches(app, {
@@ -260,7 +268,9 @@ if (!gotSingleInstanceLock && IS_HOT_RELAUNCH) {
   const waitBuf = new Int32Array(new SharedArrayBuffer(4));
   for (let i = 0; i < 60 && !gotSingleInstanceLock; i += 1) {
     Atomics.wait(waitBuf, 0, 0, 200);
-    gotSingleInstanceLock = app.requestSingleInstanceLock();
+    gotSingleInstanceLock = app.requestSingleInstanceLock({
+      multiInstanceIntent: Boolean(MULTI_INSTANCE_ARGS.explicitMulti),
+    });
   }
 }
 if (!gotSingleInstanceLock) {
@@ -1912,6 +1922,11 @@ async function doOpenDir(){
       const markConnected = this.runtime.phase === "connected";
       if (markConnected) {
         relaunchArgs.push("--reconnect-once");
+      }
+      if (MULTI_INSTANCE_ARGS.profileSlug) {
+        relaunchArgs.push(`--profile=${MULTI_INSTANCE_ARGS.profileSlug}`);
+      } else if (HAS_INSTANCE_SLOT_LOCK && FIXED_INSTANCE_LABEL) {
+        relaunchArgs.push(`--profile=${FIXED_INSTANCE_LABEL}`);
       }
       const snap = this.runtime.getSnapshot();
       const copy = this.getTrayCopy(snap);
