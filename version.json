@@ -1,38 +1,42 @@
 {
-  "version": "0.2.9",
-  "releasedAt": "2026-12-12",
+  "version": "0.2.10",
+  "releasedAt": "2026-12-13",
   "releasePage": "https://github.com/ssesweb/local-mcp/releases/latest",
   "notes": [
-    "ACP 47+ 智能体生态与三大协作预设：接入 47+ 款 ACP 兼容客户端与持久双向 JSON-RPC，支持繁忙会话默认排队、审批回执自动通知及 /handoff、/advisor、/committee 三大协同工作流，并切换 ZCode 原生会话与账号鉴权（消除 macOS Dock 跳动）",
-    "远程工作台交互终端、8px 磁吸双轨与渲染提速：移除底部表单重构终端画布直输（闪烁光标、扩展 ANSI/行覆盖、服务端 Tab 补全、Ctrl+D EOF 与移动端快捷键栏），统一桌面与工作台 8px 分隔轨及双侧 416px 零误差对齐，修复 SSE 假卡死并新增首屏单 RTT 启动与新建模型 Effort 直选",
-    "OAuth 多实例修复、多实例隔离与防隧道强占：修复 oauth-clients.json / mcp-sessions.json 覆盖竞态并实现 HMAC 单次授权码跨重启兼容与严格 redirect_uri 校验；支持 --profile / --new-instance / Ctrl 双开及 CLI+Desktop 隔离（独立 deviceId/端口/目录），实现端口占用归属区分退避与 Cloudflare/FRP/Tailscale Funnel 固定隧道防强占租约降级",
-    "Tailscale Funnel 通道与双端 10x 极速更新：内置 Tailscale Funnel、双排翻页通道选择器并修复 macOS 隔离判定，升级 Windows O(1) 替换与 macOS 进程内预解包重入互斥锁，并完善更新 HUD 双主题自适应配色"
+    "Windows 升级拉起修复与双端静默进程树治理：修复 Windows PowerShell 5.1 二维数组解包导致热更新/全量升级无法自动重拉起新实例的问题（#18），并彻底解决静默命令弹窗与前后台边界问题，实现双端临时子进程树与脱管孙进程回收（#17）",
+    "WebSocket 单连接多路复用与克制型网络状态 UI：重构 /api/ui/ws 原生 WebSocket 长连接多路复用（含无断连持久 SSE 兜底），剥离业务请求测速与 4.5s 防抖静默重连，收敛移动端更多菜单网络诊断层级并修复冷启动延迟失真与 320px/390px 窄屏截断",
+    "移动端乐观秒开、分层返回栈与三栏手势导航：新增 0ms 乐观详情切换、骨架屏、Vite 8 构建分包与窗口化列表增量渲染，补齐手机/平板安卓返回键四层逐级收起（菜单→弹窗→侧栏→列表）、左中右三栏跟手滑动与顶部一键返回当前会话条",
+    "桌面端通道分页对齐、CF 前缀行与顶部居中提醒：通道货架锁定 544px 3 列整页步进分页并消除单页假翻页箭头，整合 CF 固定域名输入框与随机/切换图标按钮，并将桌面端 Toast 统一至顶部居中悬浮队列（最小化时退回系统通知）",
+    "全桌面智能体生态全景扫描与多引擎强兼容：新增宿主内嵌引擎识别（MiniMax Design 内置 OpenCode 等），原生接入阿里 Accio/Qoder/CoPaw、Factory Droid（含 MSIX）、Hermes Agent、OpenClaw/Moltbot/Clawdbot、MoonClaw 及类 Claw 衍生壳（AutoClaw、QClaw、LobsterAI、EasyClaw、MaxClaw、KimiClaw、ArkClaw、XClaw 启发式扫描），支持只读会话聚合、CUA 适配、Skills 自动同步与冷启提速"
   ],
   "notesI18n": {
     "zh": [
-      "ACP 47+ 智能体生态与三大协作预设：接入 47+ 款 ACP 兼容客户端与持久双向 JSON-RPC，支持繁忙会话默认排队、审批回执自动通知及 /handoff、/advisor、/committee 三大协同工作流，并切换 ZCode 原生会话与账号鉴权（消除 macOS Dock 跳动）",
-      "远程工作台交互终端、8px 磁吸双轨与渲染提速：移除底部表单重构终端画布直输（闪烁光标、扩展 ANSI/行覆盖、服务端 Tab 补全、Ctrl+D EOF 与移动端快捷键栏），统一桌面与工作台 8px 分隔轨及双侧 416px 零误差对齐，修复 SSE 假卡死并新增首屏单 RTT 启动与新建模型 Effort 直选",
-      "OAuth 多实例修复、多实例隔离与防隧道强占：修复 oauth-clients.json / mcp-sessions.json 覆盖竞态并实现 HMAC 单次授权码跨重启兼容与严格 redirect_uri 校验；支持 --profile / --new-instance / Ctrl 双开及 CLI+Desktop 隔离（独立 deviceId/端口/目录），实现端口占用归属区分退避与 Cloudflare/FRP/Tailscale Funnel 固定隧道防强占租约降级",
-      "Tailscale Funnel 通道与双端 10x 极速更新：内置 Tailscale Funnel、双排翻页通道选择器并修复 macOS 隔离判定，升级 Windows O(1) 替换与 macOS 进程内预解包重入互斥锁，并完善更新 HUD 双主题自适应配色"
+      "Windows 升级拉起修复与双端静默进程树治理：修复 Windows PowerShell 5.1 二维数组解包导致热更新/全量升级无法自动重拉起新实例的问题（#18），并彻底解决静默命令弹窗与前后台边界问题，实现双端临时子进程树与脱管孙进程回收（#17）",
+      "WebSocket 单连接多路复用与克制型网络状态 UI：重构 /api/ui/ws 原生 WebSocket 长连接多路复用（含无断连持久 SSE 兜底），剥离业务请求测速与 4.5s 防抖静默重连，收敛移动端更多菜单网络诊断层级并修复冷启动延迟失真与 320px/390px 窄屏截断",
+      "移动端乐观秒开、分层返回栈与三栏手势导航：新增 0ms 乐观详情切换、骨架屏、Vite 8 构建分包与窗口化列表增量渲染，补齐手机/平板安卓返回键四层逐级收起（菜单→弹窗→侧栏→列表）、左中右三栏跟手滑动与顶部一键返回当前会话条",
+      "桌面端通道分页对齐、CF 前缀行与顶部居中提醒：通道货架锁定 544px 3 列整页步进分页并消除单页假翻页箭头，整合 CF 固定域名输入框与随机/切换图标按钮，并将桌面端 Toast 统一至顶部居中悬浮队列（最小化时退回系统通知）",
+      "全桌面智能体生态全景扫描与多引擎强兼容：新增宿主内嵌引擎识别（MiniMax Design 内置 OpenCode 等），原生接入阿里 Accio/Qoder/CoPaw、Factory Droid（含 MSIX）、Hermes Agent、OpenClaw/Moltbot/Clawdbot、MoonClaw 及类 Claw 衍生壳（AutoClaw、QClaw、LobsterAI、EasyClaw、MaxClaw、KimiClaw、ArkClaw、XClaw 启发式扫描），支持只读会话聚合、CUA 适配、Skills 自动同步与冷启提速"
     ],
     "en": [
-      "47+ ACP Agent Ecosystem & Collaboration Presets: expanded catalog to 47+ ACP-compatible clients over persistent bidirectional JSON-RPC with busy-turn queueing, approval inbox notices, /handoff /advisor /committee presets, and native ZCode app-server session/auth support without macOS Dock bounce",
-      "Interactive Terminal Canvas, 8px Magnetic Dual-Pane Alignment & Speedups: replaced the bottom form input with a direct-focus terminal canvas (blinking cursor, extended ANSI/CR rendering, server Tab completion, Ctrl+D EOF, and mobile quick-keys), unified 8px resizer rail with bilateral 416px alignment, fixed SSE stalls, added single-RTT boot and per-family model/effort pickers",
-      "OAuth Multi-Instance Persistence, Instance Isolation & Anti-Hijack Tunnel Leases: fixed oauth-clients.json / mcp-sessions.json overwrite races with HMAC single-use codes across restarts and strict redirect_uri checks; added --profile / --new-instance / Ctrl isolation (distinct deviceId, port, and state dirs), owner-aware port conflict fallback, and cross-instance leases preventing fixed-tunnel hijacking",
-      "Built-in Tailscale Funnel & 10x Fast Cross-Platform Updater: added Tailscale Funnel with paginated 2-row provider grid and macOS quarantine detection, upgraded Windows O(1) swap and macOS in-process pre-staging with re-entry mutex, plus dual-theme macOS update HUD polish"
+      "Windows PS 5.1 Relaunch Fix & Cross-Platform Silent Process Lifecycle (#18, #17): fixed Windows PowerShell 5.1 jagged-array argument unpacking so MSI/portable updates reliably relaunch new instances with --profile preservation (#18), eliminated silent command window popups, and enforced descendant/detached process-tree reaping across Windows, macOS, and Linux (#17)",
+      "Native WebSocket Multiplexing, Seamless SSE Fallback & Calm Network UI: added zero-dependency /api/ui/ws single-connection multiplexing with persistent SSE fallback, decoupled pure-link ping/pong RTT checks with 4.5s silent reconnect debounce, and toned down the mobile More menu diagnostics with cold-start RTT calibration and zero truncation on 320px-390px viewports",
+      "Mobile Optimistic Instant Open, Layered Back Stack & 3-Pane Swipe Navigation: delivered 0ms optimistic session switching, skeleton screens, Vite 8 Rolldown web bundles, windowed list rendering, 4-layer Android back-key dismissal (menus -> modals -> drawers -> list), 3-pane swipe gestures, and a return-to-active-session bar",
+      "Desktop Paginated Provider Shelf, CF Prefix Row & Top-Center Toasts: locked the provider shelf to 544px 3-column whole-page pagination without dummy arrows, unified the 32px Cloudflare domain prefix combo input, and aligned desktop in-app notifications with a top-center toast stack (system fallback when minimized)",
+      "Host Embedded Runtimes & Panoramic Desktop Agent Ecosystem Discovery: added host-bundled runtime detection (MiniMax Design OpenCode, etc.) plus native support for Alibaba Accio/Qoder/CoPaw, Factory Droid (MSIX), Hermes Agent, OpenClaw/Moltbot/Clawdbot, MoonClaw, and Claw-family shells (AutoClaw, QClaw, LobsterAI, EasyClaw, MaxClaw, KimiClaw, ArkClaw, and heuristic *claw*/XClaw scanning) with read-only session parsing, CUA fallback, Skills auto-sync, and faster cold-start probing"
     ],
     "ja": [
-      "47種以上の ACP エージェント連携と3大協調プリセット：持続型双方向 JSON-RPC による 47+ ACP クライアント対応、ビジー時キュー待機、承認通知、/handoff・/advisor・/committee ワークフロー、ZCode ネイティブセッション認証および macOS Dock バウンス抑止を実装",
-      "対話ターミナル刷新・8px 磁気スナップ・描画高速化：下部フォーム入力を廃止し点滅カーソル・拡張 ANSI/上書き描画・Tab 補完・Ctrl+D EOF・モバイルクイックキーを備えた直接入力キャンバスへ刷新、8px 分割レールと 416px 両側整列・SSE 停滞修正・単一 RTT 起動とモデル/Effort 直選択に対応",
-      "OAuth 永続化修正・マルチインスタンス分離・固定トンネル乗っ取り防止：oauth-clients.json / mcp-sessions.json 競合上書きと再起動跨ぎ HMAC 認可コード・厳格 redirect_uri 検証を修正；--profile / --new-instance / Ctrl 分離（個別 deviceId・ポート・状態ディレクトリ）、所有者識別ポート退避、Cloudflare/FRP/Tailscale Funnel 排他リースを追加",
-      "Tailscale Funnel 内蔵と双端 10x 高速アップデータ：Tailscale Funnel と2段ページング切替・macOS 隔離判定を追加し、Windows O(1) 置換・macOS インプロセス事前展開と再入ミューテックスおよび更新 HUD デュアルテーマ適応を整備"
+      "Windows PS 5.1 自動再起動修正＆両端サイレントプロセス木回収（#18・#17）：Windows PowerShell 5.1 の配列展開不具合による更新後再起動失敗を修正し（#18）、サイレントコマンドのポップアップ抑止・前後台境界制御および Windows/macOS/Linux の子孫/孤立プロセス回収を実装（#17）",
+      "ネイティブ WebSocket 多重化・SSE 継続フォールバック＆控えめ通信状態 UI：/api/ui/ws 単一接続多重化と再接続不要の SSE フォールバックを構築し、4.5秒デバウンス無音再接続・純粋リンク RTT 計測へ分離、モバイル詳細メニューの診断 UI を整理しコールドスタート歪みと 320px/390px 文字切れを解消",
+      "モバイル 0ms 楽観表示・階層バックスタック＆3ペインスワイプ操作：0ms 楽観切替・スケルトン・Vite 8 バンドル分割・増分リスト描画を導入し、Android 戻るキーの4段階階層解除（メニュー→モーダル→ドロワー→一覧）と3ペイン連動スワイプおよび進行中セッション復帰バーを実装",
+      "デスクトップ2段チャネル改ページ・CF 固定ドメイン行＆上部中央トースト：チャネル一覧を 544px 3列の完全改ページへ統一し不要な矢印を除去、CF プレフィックス入力行を一体化し、デスクトップ通知を上部中央トーストへ統一（最小化時は OS 通知へ切替）",
+      "ホスト内蔵ランタイム＆デスクトップAIエコシステム自動検出：ホスト内蔵 CLI（MiniMax Design OpenCode 等）に加え、Alibaba Accio/Qoder/CoPaw、Factory Droid（MSIX対応）、Hermes Agent、OpenClaw/Moltbot/Clawdbot、MoonClaw、各種 Claw 派生シェル（AutoClaw/QClaw/LobsterAI/EasyClaw/MaxClaw/KimiClaw/ArkClaw・XClaw ヒューリスティック検出）にネイティブ対応し、読取専用セッション集約・CUA 連携・Skills 自動同期と起動高速化を実現"
     ]
   },
   "downloads": {
-    "winSetup": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.9/LocalMCP-0.2.9-win-x64.msi",
-    "winPortable": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.9/LocalMCP-0.2.9-win-x64-portable.zip",
-    "macZip": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.9/LocalMCP-0.2.9-mac-arm64.zip",
-    "macDmg": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.9/LocalMCP-0.2.9-mac-arm64.dmg",
-    "checksums": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.9/SHA256SUMS.txt"
+    "winSetup": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.10/LocalMCP-0.2.10-win-x64.msi",
+    "winPortable": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.10/LocalMCP-0.2.10-win-x64-portable.zip",
+    "macZip": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.10/LocalMCP-0.2.10-mac-arm64.zip",
+    "macDmg": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.10/LocalMCP-0.2.10-mac-arm64.dmg",
+    "checksums": "https://github.com/ssesweb/local-mcp/releases/download/v0.2.10/SHA256SUMS.txt"
   }
 }
