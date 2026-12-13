@@ -1826,12 +1826,17 @@ export async function createOrRegisterAgentProject({
     }
 
     if (engine === "zcode" || engine === "opencode") {
-      const opencodeLocs = engine === "opencode" ? discoverOpenCodeLocations({ homeDir, env }) : [];
+      const opencodeLocs = engine === "opencode" ? discoverOpenCodeLocations({ home: homeDir, env }) : [];
       const existsEngineDir =
         engine === "zcode"
           ? existsSync(path.join(homeDir, ".zcode"))
-          : opencodeLocs.some((loc) => loc.hasDataDir || loc.configPaths.length > 0 || Boolean(loc.bundledBin)) ||
-            Boolean(providers?.get?.("opencode")?.probe?.()?.installed);
+          : opencodeLocs.some(
+              (loc) =>
+                loc.hasDataDir ||
+                (loc.opencodeConfigDir && existsSync(loc.opencodeConfigDir)) ||
+                loc.configPaths.length > 0 ||
+                Boolean(loc.bundledBin)
+            ) || Boolean(providers?.get?.("opencode")?.probe?.()?.installed);
       if (existsEngineDir || !wantsAll) {
         recordedEngineNames.push(engine);
         registeredEngines.push({ engine, updated: true, method: "localmcp_registry" });

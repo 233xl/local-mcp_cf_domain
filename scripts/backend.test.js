@@ -18172,12 +18172,24 @@ test("Host-embedded agent discovery without global CLI detects MiniMax Design an
   await mkdir(home, { recursive: true });
   await mkdir(path.join(workspace, ".git"), { recursive: true });
 
-  // Windows host app fixture: MiniMax Design + embedded opencode.exe + @hilo ai-runtime SQLite DB
-  const mmBin = path.join(localAppData, "Programs", "MiniMax Design", "current", "resources", "opencode", "opencode.exe");
+  const curPlat = os.platform();
+  // Cross-platform MiniMax Design host app fixture + embedded opencode + @hilo ai-runtime SQLite DB
+  const mmBin =
+    curPlat === "win32"
+      ? path.join(localAppData, "Programs", "MiniMax Design", "current", "resources", "opencode", "opencode.exe")
+      : curPlat === "darwin"
+        ? path.join(home, "Applications", "MiniMax Design.app", "Contents", "Resources", "opencode", "opencode")
+        : path.join(home, ".local", "opt", "MiniMax Design", "resources", "opencode", "opencode");
   await mkdir(path.dirname(mmBin), { recursive: true });
-  await writeFile(mmBin, "@echo off\r\n", "utf8");
+  await writeFile(mmBin, curPlat === "win32" ? "@echo off\r\n" : "#!/bin/sh\nexit 0\n", "utf8");
+  if (curPlat !== "win32") await chmod(mmBin, 0o755);
 
-  const hiloRoot = path.join(appData, "@hilo", "desktop");
+  const hiloRoot =
+    curPlat === "win32"
+      ? path.join(appData, "@hilo", "desktop")
+      : curPlat === "darwin"
+        ? path.join(home, "Library", "Application Support", "@hilo", "desktop")
+        : path.join(home, ".config", "@hilo", "desktop");
   const dataHome = path.join(hiloRoot, "ai-runtime", "data-home");
   const configHome = path.join(hiloRoot, "ai-runtime", "config-home");
   const cacheHome = path.join(hiloRoot, "ai-runtime", "cache-home");
@@ -18282,48 +18294,46 @@ test("Host-embedded agent discovery without global CLI detects MiniMax Design an
     LOCALMCP_DISABLE_EVERYTHING_PROBE: "1",
   };
 
-  if (os.platform() === "win32") {
-    const resolved = resolveExecutableWithOrigin(["opencode"], [], { env: hostOnlyEnv, home, platform: "win32" });
-    assert.equal(resolved.path, mmBin);
-    assert.equal(resolved.onPath, false);
-    assert.equal(resolved.source, "host_bundled");
-    assert.equal(resolved.hostId, "minimax-design");
-    assert.equal(resolved.hostLabel, "MiniMax Design");
+  const resolved = resolveExecutableWithOrigin(["opencode"], [], { env: hostOnlyEnv, home, platform: curPlat });
+  assert.equal(resolved.path, mmBin);
+  assert.equal(resolved.onPath, false);
+  assert.equal(resolved.source, "host_bundled");
+  assert.equal(resolved.hostId, "minimax-design");
+  assert.equal(resolved.hostLabel, "MiniMax Design");
 
-    const acpInfo = detectAcpAgent("opencode", { env: hostOnlyEnv, home, platform: "win32" });
-    assert.equal(acpInfo.acpSupported, true);
-    assert.equal(acpInfo.acpBin, mmBin);
-    assert.equal(acpInfo.bundledInHost, true);
-    assert.equal(acpInfo.hostLabel, "MiniMax Design");
-    assert.equal(acpInfo.env?.XDG_DATA_HOME, dataHome);
+  const acpInfo = detectAcpAgent("opencode", { env: hostOnlyEnv, home, platform: curPlat });
+  assert.equal(acpInfo.acpSupported, true);
+  assert.equal(acpInfo.acpBin, mmBin);
+  assert.equal(acpInfo.bundledInHost, true);
+  assert.equal(acpInfo.hostLabel, "MiniMax Design");
+  assert.equal(acpInfo.env?.XDG_DATA_HOME, dataHome);
 
-    const spawned = [];
-    const adapter = createOpenCodeAdapter({
-      homeDir: home,
-      env: hostOnlyEnv,
-      manageServer: false,
-      spawnCli: (opts) => {
-        spawned.push(opts);
-        return { pid: 9011 };
-      },
-    });
-    const probe = adapter.probe();
-    assert.equal(probe.installed, true);
-    assert.equal(probe.available, true);
-    assert.equal(probe.executable, mmBin);
-    assert.equal(probe.hostId, "minimax-design");
-    assert.equal(probe.hostLabel, "MiniMax Design");
-    assert.equal(probe.issue, "not_on_path");
-    assert.match(probe.nextStep, /MiniMax Design/);
-    assert.match(probe.detail, /MiniMax Design bundled/);
+  const spawned = [];
+  const adapter = createOpenCodeAdapter({
+    homeDir: home,
+    env: hostOnlyEnv,
+    manageServer: false,
+    spawnCli: (opts) => {
+      spawned.push(opts);
+      return { pid: 9011 };
+    },
+  });
+  const probe = adapter.probe();
+  assert.equal(probe.installed, true);
+  assert.equal(probe.available, true);
+  assert.equal(probe.executable, mmBin);
+  assert.equal(probe.hostId, "minimax-design");
+  assert.equal(probe.hostLabel, "MiniMax Design");
+  assert.equal(probe.issue, "not_on_path");
+  assert.match(probe.nextStep, /MiniMax Design/);
+  assert.match(probe.detail, /MiniMax Design bundled/);
 
-    await adapter.dispatch({ prompt: "hello bundled host", cwd: workspace });
-    assert.equal(spawned.length, 1);
-    assert.equal(spawned[0].bin, mmBin);
-    assert.equal(spawned[0].env?.XDG_DATA_HOME, dataHome);
-    assert.equal(spawned[0].env?.XDG_CONFIG_HOME, configHome);
-    assert.equal(spawned[0].env?.OPENCODE_TEST_HOME, runtimeHome);
-  }
+  await adapter.dispatch({ prompt: "hello bundled host", cwd: workspace });
+  assert.equal(spawned.length, 1);
+  assert.equal(spawned[0].bin, mmBin);
+  assert.equal(spawned[0].env?.XDG_DATA_HOME, dataHome);
+  assert.equal(spawned[0].env?.XDG_CONFIG_HOME, configHome);
+  assert.equal(spawned[0].env?.OPENCODE_TEST_HOME, runtimeHome);
 
   // Cross-platform generic macOS desktop host bundle discovery (unknown host app)
   const macAppsDir = path.join(dir, "MacApplications");
@@ -18356,27 +18366,25 @@ test("Host-embedded agent discovery without global CLI detects MiniMax Design an
 
   const sessCtx = findOpenCodeSessionContext(home, "ses_mm_only_1", {
     env: hostOnlyEnv,
-    platform: os.platform() === "win32" ? "win32" : "linux",
+    platform: curPlat,
   });
   assert.ok(sessCtx);
   assert.equal(sessCtx.cwd, workspace);
   assert.equal(sessCtx.env.XDG_DATA_HOME, dataHome);
 
-  if (os.platform() === "win32") {
-    const projects = discoverAgentProjects({ homeDir: home, env: hostOnlyEnv, allowedRoots: [dir] });
-    const projRec = projects.find((p) => path.resolve(p.path).toLowerCase() === path.resolve(workspace).toLowerCase());
-    assert.ok(projRec);
-    assert.ok(projRec.engines.includes("opencode"));
+  const projects = discoverAgentProjects({ homeDir: home, env: hostOnlyEnv, allowedRoots: [dir] });
+  const projRec = projects.find((p) => path.resolve(p.path).toLowerCase() === path.resolve(workspace).toLowerCase());
+  assert.ok(projRec);
+  assert.ok(projRec.engines.includes("opencode"));
 
-    const catalog = getEngineModelCatalogSync({ homeDir: home, env: hostOnlyEnv });
-    assert.ok(catalog.opencode.models.some((m) => m.id === "minimax-cn/glm-5.3-flash"));
+  const catalog = getEngineModelCatalogSync({ homeDir: home, env: hostOnlyEnv });
+  assert.ok(catalog.opencode.models.some((m) => m.id === "minimax-cn/glm-5.3-flash"));
 
-    const quota = await collectOpenCodeQuota({ homeDir: home, env: hostOnlyEnv });
-    assert.equal(quota.officialAuth?.loggedIn, true);
-    assert.equal(quota.localUsage.sessionCount, 1);
-    assert.equal(quota.localUsage.latestModel, "glm-5.3-flash");
-    assert.deepEqual(quota.embeddedHosts, ["MiniMax Design"]);
-  }
+  const quota = await collectOpenCodeQuota({ homeDir: home, env: hostOnlyEnv });
+  assert.equal(quota.officialAuth?.loggedIn, true);
+  assert.equal(quota.localUsage.sessionCount, 1);
+  assert.equal(quota.localUsage.latestModel, "glm-5.3-flash");
+  assert.deepEqual(quota.embeddedHosts, ["MiniMax Design"]);
 });
 
 test("Dual OpenCode coexistence merges global and host DBs and aligns resume env per session provenance", async (t) => {
@@ -18443,7 +18451,9 @@ test("Dual OpenCode coexistence merges global and host DBs and aligns resume env
   const hostBin =
     process.platform === "win32"
       ? path.join(localAppData, "Programs", "MiniMax Design", "current", "resources", "opencode", "opencode.exe")
-      : path.join(home, "Applications", "MiniMax Design.app", "Contents", "Resources", "opencode", "opencode");
+      : process.platform === "darwin"
+        ? path.join(home, "Applications", "MiniMax Design.app", "Contents", "Resources", "opencode", "opencode")
+        : path.join(home, ".local", "opt", "MiniMax Design", "resources", "opencode", "opencode");
   await mkdir(path.dirname(hostBin), { recursive: true });
   await writeFile(hostBin, process.platform === "win32" ? "@echo off\r\n" : "#!/bin/sh\n", "utf8");
   if (process.platform !== "win32") await chmod(hostBin, 0o755);

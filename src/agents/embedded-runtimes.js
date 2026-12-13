@@ -670,12 +670,14 @@ function buildLocationObject({
  */
 export function discoverOpenCodeLocations({
   platform = PLATFORM,
-  home = os.homedir(),
+  home: rawHome = "",
+  homeDir = "",
   env = process.env,
   existsSyncFn = existsSync,
   readdirSyncFn = readdirSync,
   readFileSyncFn = readFileSync,
 } = {}) {
+  const home = rawHome || homeDir || os.homedir();
   const dirs = resolvePlatformEnvDirs({ platform, home, env });
   const locations = [];
   const byDataDirKey = new Map();
