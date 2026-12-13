@@ -205,6 +205,9 @@ test("Web Console Playwright 7-viewport x 3-locale alignment, overflow, computed
     const u = new URL(req.url || "/", "http://127.0.0.1");
     void router.handle(req, res, u);
   });
+  srv.on("upgrade", (req, socket, head) => {
+    router.handleUpgrade(req, socket, head);
+  });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
   t.after(async () => {
     router.close();
@@ -421,10 +424,26 @@ with sync_playwright() as p:
                     f"{lang} {vw}x{vh} closed stop vs theme {prop}: {btns_closed['stopBtn'][prop]} vs {btns_closed['themeBtn'][prop]}"
                 )
 
-    # 3. Inspect open modals (create, quota, perms) on desktop & mobile
+    # 3. Inspect open modals (create, quota, perms) + Calm Network UI on desktop & mobile
     page.set_viewport_size({"width": 1440, "height": 900})
     page.goto(session_url, wait_until="networkidle")
     page.wait_for_selector("#detail-header-region", timeout=10000)
+    desk_net = page.evaluate("""() => {
+        const badge = document.querySelector('.desktop-only-rtt .link-rtt-pill');
+        const alertVisible = Array.from(document.querySelectorAll('.net-alert-pill')).filter(el => getComputedStyle(el).display !== 'none').length;
+        return {
+            badgeVisible: Boolean(badge && getComputedStyle(badge).display !== 'none' && badge.getBoundingClientRect().width > 0),
+            badgeText: badge ? badge.textContent.trim() : '',
+            alertVisible,
+        };
+    }""")
+    assert desk_net["badgeVisible"] and desk_net["badgeText"].startswith("["), f"1440x900 desktop bracket net badge expected: {desk_net}"
+    assert desk_net["alertVisible"] == 0, f"1440x900 should have 0 alert pills when online: {desk_net}"
+    page.click('.desktop-only-rtt [data-action="toggle-rtt-popover"]')
+    page.wait_for_selector('#rtt-popover', timeout=3000)
+    inspect_common(page, "rtt-popover-1440x900")
+    page.click('.desktop-only-rtt [data-action="toggle-rtt-popover"]')
+
     for act in ("open-create", "open-quota", "open-perms"):
         page.click(f'.topbar-actions [data-action="{act}"]')
         page.wait_for_selector(".modal-card", timeout=5000)
@@ -444,16 +463,24 @@ with sync_playwright() as p:
     mob_list_state = page.evaluate("""() => {
         const brand = document.querySelector('.brand-title');
         const drawer = document.getElementById('mobile-filter-drawer');
-        const rtt = document.querySelector('.mobile-only-rtt .link-rtt-pill');
+        const visibleRttPills = Array.from(document.querySelectorAll('.link-rtt-pill, .net-alert-pill, .desktop-only-rtt')).filter(el => {
+            const st = getComputedStyle(el);
+            return st.display !== 'none' && el.getBoundingClientRect().width > 0;
+        }).length;
         return {
             brandClipped: brand ? brand.scrollWidth > brand.clientWidth + 1 : true,
             drawerHidden: drawer ? getComputedStyle(drawer).display === 'none' : false,
-            rttVisible: rtt ? getComputedStyle(rtt).display !== 'none' && rtt.getBoundingClientRect().width > 0 : false,
+            visibleRttPills,
         };
     }""")
     assert not mob_list_state["brandClipped"], f"375x812 brand-title clipped: {mob_list_state}"
     assert mob_list_state["drawerHidden"], f"375x812 filter drawer should be collapsed by default: {mob_list_state}"
-    assert mob_list_state["rttVisible"], f"375x812 link-rtt-pill should be visible: {mob_list_state}"
+    assert mob_list_state["visibleRttPills"] == 0, f"375x812 topbar must show zero permanent RTT/weak-net pills when online: {mob_list_state}"
+    page.click('.topbar-actions [data-action="toggle-topbar-menu"]')
+    page.wait_for_selector('.topbar-more-popover .topbar-more-net-card', timeout=3000)
+    inspect_common(page, "topbar-menu-net-card-375x812")
+    page.click('.topbar-actions [data-action="toggle-topbar-menu"]')
+    page.wait_for_timeout(40)
     for act in ("open-quota", "open-perms"):
         page.click('.topbar-actions [data-action="toggle-topbar-menu"]')
         page.wait_for_selector('.topbar-more-popover', timeout=3000)
@@ -464,13 +491,18 @@ with sync_playwright() as p:
         page.click('.modal-head [data-action="close-modals"]')
         page.wait_for_timeout(80)
 
-    # 4. Tablet / landscape-short / mobile viewports across 3 locales
+    # 4. Tablet / landscape-short / mobile viewports across 3 locales (desktop badge strictly hidden <960px)
     for lang in ("zh", "en", "ja"):
         page.evaluate("(l) => { localStorage.setItem('lmcp_ui_lang', l); localStorage.setItem('lmcp_ui_right_open', '0'); }", lang)
         for vw, vh in ((768, 1024), (812, 375), (375, 812)):
             page.set_viewport_size({"width": vw, "height": vh})
             page.goto(session_url, wait_until="networkidle")
             page.wait_for_selector("#detail-header-region", timeout=10000)
+            desk_leak = page.evaluate("""() => {
+                const d = document.querySelector('.desktop-only-rtt');
+                return d ? (getComputedStyle(d).display !== 'none' || d.getBoundingClientRect().width > 0) : false;
+            }""")
+            assert not desk_leak, f"{lang} {vw}x{vh}: desktop-only-rtt must never leak below 960px"
             inspect_common(page, f"responsive-{lang}-{vw}x{vh}")
 
     # 5. Left pane pause-refresh button width (32px) & hover-freeze DOM preservation

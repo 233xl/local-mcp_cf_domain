@@ -150,13 +150,28 @@ export function createSessionStreamManager({
     }
   }
 
+  function deliverEventToSubscriber(sub, eventObj, cachedSsePayload = "") {
+    if (!sub) return false;
+    if (typeof sub.sendEvent === "function") {
+      return sub.sendEvent(eventObj) !== false;
+    }
+    const payload = cachedSsePayload || `data: ${JSON.stringify(eventObj)}\n\n`;
+    sub.write(payload);
+    return true;
+  }
+
   function writeDeltaToSubscribers(w, eventObj) {
-    const payload = `data: ${JSON.stringify(eventObj)}\n\n`;
-    for (const res of Array.from(w.subscribers)) {
+    let cachedSsePayload = "";
+    for (const sub of Array.from(w.subscribers)) {
       try {
-        res.write(payload);
+        if (typeof sub?.sendEvent !== "function" && !cachedSsePayload) {
+          cachedSsePayload = `data: ${JSON.stringify(eventObj)}\n\n`;
+        }
+        if (!deliverEventToSubscriber(sub, eventObj, cachedSsePayload)) {
+          unsubscribe(sub);
+        }
       } catch {
-        unsubscribe(res);
+        unsubscribe(sub);
       }
     }
   }
@@ -272,7 +287,9 @@ export function createSessionStreamManager({
             w.lastSentSig = nextSig;
             const ev = buildSessionDeltaEvent(session, reason);
             try {
-              targetRes.write(`data: ${JSON.stringify(ev)}\n\n`);
+              if (!deliverEventToSubscriber(targetRes, ev)) {
+                unsubscribe(targetRes);
+              }
             } catch {
               unsubscribe(targetRes);
             }
@@ -355,7 +372,7 @@ export function createSessionStreamManager({
           if (!sinceVersion || (w.lastVersion && sinceVersion !== w.lastVersion)) {
             const ev = buildSessionDeltaEvent(initialRes.session, "catchup");
             try {
-              res.write(`data: ${JSON.stringify(ev)}\n\n`);
+              deliverEventToSubscriber(res, ev);
             } catch {}
           }
         }

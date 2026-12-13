@@ -1,6 +1,7 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { connect as netConnect } from "node:net";
+import { computeWebSocketAccept, createServerWsConnection } from "./ws-server.js";
 
 const MAX_TUNNELS = 8;
 const DEFAULT_TTL_MINUTES = 30;
@@ -10,7 +11,6 @@ const MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024;
 const RELAY_REQUEST_TIMEOUT_MS = 30_000;
 const RELAY_POLL_TIMEOUT_MS = 25_000;
 const RELAY_POLL_GRACE_MS = 10_000;
-const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 const HOP_BY_HOP = new Set([
   "connection",
@@ -67,170 +67,6 @@ function rewriteLocation(location, token, port) {
     } catch {}
   }
   return location;
-}
-
-function encodeWsFrame(opcode, payloadBuf) {
-  const payload = Buffer.isBuffer(payloadBuf) ? payloadBuf : Buffer.from(payloadBuf || "");
-  const len = payload.length;
-  let header;
-  if (len < 126) {
-    header = Buffer.allocUnsafe(2);
-    header[0] = 0x80 | (opcode & 0x0f);
-    header[1] = len;
-  } else if (len < 65536) {
-    header = Buffer.allocUnsafe(4);
-    header[0] = 0x80 | (opcode & 0x0f);
-    header[1] = 126;
-    header.writeUInt16BE(len, 2);
-  } else {
-    header = Buffer.allocUnsafe(10);
-    header[0] = 0x80 | (opcode & 0x0f);
-    header[1] = 127;
-    header.writeBigUInt64BE(BigInt(len), 2);
-  }
-  return Buffer.concat([header, payload]);
-}
-
-function createServerWsConnection(socket, initialHead, { onText, onClose }) {
-  let buffer = initialHead && initialHead.length > 0 ? Buffer.from(initialHead) : Buffer.alloc(0);
-  let fragChunks = [];
-  let fragOpcode = 0;
-  let closed = false;
-
-  const sendFrame = (opcode, payload) => {
-    if (closed || socket.destroyed) return false;
-    try {
-      socket.write(encodeWsFrame(opcode, payload));
-      return true;
-    } catch {
-      return false;
-    }
-  };
-
-  const close = (code = 1000) => {
-    if (closed) return;
-    closed = true;
-    clearInterval(pingTimer);
-    try {
-      const body = Buffer.allocUnsafe(2);
-      body.writeUInt16BE(code, 0);
-      if (!socket.destroyed) socket.write(encodeWsFrame(0x8, body));
-    } catch {}
-    try {
-      socket.end();
-      socket.destroy();
-    } catch {}
-    onClose?.();
-  };
-
-  const pingTimer = setInterval(() => {
-    sendFrame(0x9, Buffer.from("ping"));
-  }, 25_000);
-  pingTimer.unref?.();
-
-  const processBuffer = () => {
-    while (!closed && buffer.length >= 2) {
-      const b0 = buffer[0];
-      const b1 = buffer[1];
-      const fin = (b0 & 0x80) !== 0;
-      const opcode = b0 & 0x0f;
-      const masked = (b1 & 0x80) !== 0;
-      let payloadLen = b1 & 0x7f;
-      let offset = 2;
-
-      if (payloadLen === 126) {
-        if (buffer.length < 4) return;
-        payloadLen = buffer.readUInt16BE(2);
-        offset = 4;
-      } else if (payloadLen === 127) {
-        if (buffer.length < 10) return;
-        const bigLen = buffer.readBigUInt64BE(2);
-        if (bigLen > BigInt(MAX_WS_MESSAGE_BYTES)) {
-          close(1009);
-          return;
-        }
-        payloadLen = Number(bigLen);
-        offset = 10;
-      }
-
-      if (payloadLen > MAX_WS_MESSAGE_BYTES) {
-        close(1009);
-        return;
-      }
-
-      const maskBytes = masked ? 4 : 0;
-      if (buffer.length < offset + maskBytes + payloadLen) return;
-
-      const payload = Buffer.allocUnsafe(payloadLen);
-      if (masked) {
-        const mask = buffer.subarray(offset, offset + 4);
-        const start = offset + 4;
-        for (let i = 0; i < payloadLen; i++) {
-          payload[i] = buffer[start + i] ^ mask[i & 3];
-        }
-      } else {
-        buffer.copy(payload, 0, offset, offset + payloadLen);
-      }
-
-      buffer = buffer.subarray(offset + maskBytes + payloadLen);
-
-      if (opcode === 0x8) {
-        close(1000);
-        return;
-      }
-      if (opcode === 0x9) {
-        sendFrame(0xA, payload);
-        continue;
-      }
-      if (opcode === 0xA) {
-        continue;
-      }
-      if (opcode === 0x1 || opcode === 0x2) {
-        if (fin) {
-          if (opcode === 0x1) onText?.(payload.toString("utf8"));
-        } else {
-          fragOpcode = opcode;
-          fragChunks = [payload];
-        }
-      } else if (opcode === 0x0 && fragOpcode) {
-        fragChunks.push(payload);
-        const total = fragChunks.reduce((acc, c) => acc + c.length, 0);
-        if (total > MAX_WS_MESSAGE_BYTES) {
-          close(1009);
-          return;
-        }
-        if (fin) {
-          const full = Buffer.concat(fragChunks);
-          const doneOpcode = fragOpcode;
-          fragChunks = [];
-          fragOpcode = 0;
-          if (doneOpcode === 0x1) onText?.(full.toString("utf8"));
-        }
-      }
-    }
-  };
-
-  socket.on("data", (chunk) => {
-    if (closed) return;
-    buffer = buffer.length > 0 ? Buffer.concat([buffer, chunk]) : chunk;
-    processBuffer();
-  });
-  socket.on("close", () => close(1000));
-  socket.on("error", () => close(1006));
-
-  if (buffer.length > 0) {
-    processBuffer();
-  }
-
-  return {
-    get closed() {
-      return closed;
-    },
-    sendJson(obj) {
-      return sendFrame(0x1, Buffer.from(JSON.stringify(obj), "utf8"));
-    },
-    close,
-  };
 }
 
 function readRequestBody(req, maxBytes) {
@@ -773,7 +609,7 @@ export function createPortProxy({ config }) {
       return;
     }
 
-    const accept = createHash("sha1").update(wsKey + WS_GUID).digest("base64");
+    const accept = computeWebSocketAccept(wsKey);
     socket.write(
       "HTTP/1.1 101 Switching Protocols\r\n" +
         "Upgrade: websocket\r\n" +

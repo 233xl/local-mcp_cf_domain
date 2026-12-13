@@ -545,6 +545,39 @@ const httpServer = createServer((req, res) => {
 });
 
 httpServer.on("upgrade", (req, socket, head) => {
+  let url;
+  try {
+    url = new URL(req.url || "/", "http://localhost");
+  } catch {
+    try {
+      socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+    } catch {}
+    return;
+  }
+  if (url.pathname === "/api/ui/ws") {
+    config.reload();
+    if (config.state.connectionMode === "local") {
+      if (!auth.isDirectLoopback(req) || !auth.isLoopbackHostHeader(req) || auth.hasCrossSiteWebOrigin(req)) {
+        try {
+          socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+          socket.destroy();
+        } catch {}
+        return;
+      }
+    } else if (
+      auth.isDirectLoopback(req) &&
+      String(req.headers["sec-fetch-site"] || "").trim().toLowerCase() === "cross-site"
+    ) {
+      try {
+        socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+      } catch {}
+      return;
+    }
+    uiRouter.handleUpgrade(req, socket, head, url);
+    return;
+  }
   portProxy.handleUpgrade(req, socket, head);
 });
 
