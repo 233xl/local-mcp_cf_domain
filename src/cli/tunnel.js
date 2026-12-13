@@ -263,6 +263,7 @@ export async function ensureTsfunnelCli(homeDir, { env = process.env, fetchFn = 
         execFileSync("/usr/bin/xattr", ["-d", "com.apple.quarantine", localBin], {
           timeout: 3000,
           stdio: ["ignore", "ignore", "ignore"],
+          windowsHide: true,
         });
       } catch {}
     }

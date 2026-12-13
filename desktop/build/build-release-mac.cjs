@@ -64,7 +64,7 @@ async function main() {
   }
 
   console.log("[mac-release] Building renderer UI...");
-  execSync("npm run desktop:ui", { cwd: ROOT_DIR, stdio: "inherit" });
+  execSync("npm run desktop:ui", { cwd: ROOT_DIR, stdio: "inherit", windowsHide: true });
 
   fs.mkdirSync(RELEASE_DIR, { recursive: true });
   const stageDir = path.join(RELEASE_DIR, "_mac-stage");
@@ -116,6 +116,7 @@ async function main() {
     execSync("npm install --omit=dev --ignore-scripts --no-audit --no-fund", {
       cwd: stageDir,
       stdio: "inherit",
+      windowsHide: true,
     });
     const pruned = pruneNodeModules(path.join(stageDir, "node_modules"));
     console.log(`[mac-release] Pruned ${pruned.removedFiles} non-runtime files and ${pruned.removedDirs} dirs from node_modules.`);
@@ -139,7 +140,7 @@ async function main() {
     const swiftBgScript = path.join(__dirname, "render-dmg-bg-mac.swift");
     let renderedSwiftBg = false;
     if (fs.existsSync(swiftBgScript)) {
-      const swiftRes = spawnSync("swift", [swiftBgScript, dmgBgPng], { stdio: "pipe" });
+      const swiftRes = spawnSync("swift", [swiftBgScript, dmgBgPng], { stdio: "pipe", windowsHide: true });
       if (swiftRes.status === 0 && fs.existsSync(dmgBgPng)) {
         renderedSwiftBg = true;
       }
@@ -216,6 +217,7 @@ async function main() {
     execFileSync(ebBin, ["--mac", "--arm64", "--publish", "never", "--config", ebConfigPath], {
       cwd: ROOT_DIR,
       stdio: "inherit",
+      windowsHide: true,
       env: {
         ...process.env,
         CSC_IDENTITY_AUTO_DISCOVERY: "false",
@@ -236,6 +238,7 @@ async function main() {
     execFileSync("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", appBundlePath, macZipPath], {
       cwd: ROOT_DIR,
       stdio: "inherit",
+      windowsHide: true,
     });
   } finally {
     fs.rmSync(stageDir, { recursive: true, force: true });

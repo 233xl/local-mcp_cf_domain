@@ -268,7 +268,7 @@ function buildAndEmbedLocalizedMsiTransforms({ baseMsiPath, savedWxsPath, appOut
       execFileSync(
         candleExe,
         ["-arch", "x64", `-dappDir=${appOutDir}`, "-out", locObjPath, locWxsPath],
-        { cwd: workDir, stdio: "inherit" }
+        { cwd: workDir, stdio: "inherit", windowsHide: true }
       );
       execFileSync(
         lightExe,
@@ -288,7 +288,7 @@ function buildAndEmbedLocalizedMsiTransforms({ baseMsiPath, savedWxsPath, appOut
           cabCacheDir,
           locObjPath,
         ],
-        { cwd: workDir, stdio: "inherit" }
+        { cwd: workDir, stdio: "inherit", windowsHide: true }
       );
       transformSpecs.push(`${loc.lcid}=${locMsiPath}`);
     }
@@ -309,7 +309,7 @@ function buildAndEmbedLocalizedMsiTransforms({ baseMsiPath, savedWxsPath, appOut
         "-TransformsSpec",
         transformSpecs.join(";"),
       ],
-      { cwd: ROOT_DIR, stdio: "inherit" }
+      { cwd: ROOT_DIR, stdio: "inherit", windowsHide: true }
     );
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
@@ -361,6 +361,7 @@ async function buildBaseUnpacked(targetDir, { portable, icoPath }) {
       cwd: ROOT_DIR,
       stdio: "inherit",
       env: process.env,
+      windowsHide: true,
     });
   }
   if (!fs.existsSync(electronExeSrc)) {
@@ -439,6 +440,7 @@ async function buildBaseUnpacked(targetDir, { portable, icoPath }) {
   execSync("npm install --omit=dev --prefer-offline --ignore-scripts --no-audit --no-fund", {
     cwd: appResDir,
     stdio: "inherit",
+    windowsHide: true,
   });
   const pruned = pruneNodeModules(path.join(appResDir, "node_modules"));
   console.log(`[release] Pruned ${pruned.removedFiles} non-runtime files and ${pruned.removedDirs} dirs from node_modules.`);
@@ -496,7 +498,7 @@ async function main() {
   const skipSetup = process.argv.includes("--portable-only");
 
   console.log("[release] Building renderer UI and Windows icon...");
-  execSync("npm run desktop:ui", { cwd: ROOT_DIR, stdio: "inherit" });
+  execSync("npm run desktop:ui", { cwd: ROOT_DIR, stdio: "inherit", windowsHide: true });
   const icoPath = buildWindowsIcon();
 
   fs.mkdirSync(RELEASE_DIR, { recursive: true });
@@ -514,7 +516,7 @@ async function main() {
     execFileSync(
       "7z",
       ["a", "-tzip", "-mmt=on", "-mx=5", "-mcu=on", portableZip, path.basename(portableDir)],
-      { cwd: RELEASE_DIR, stdio: "inherit" }
+      { cwd: RELEASE_DIR, stdio: "inherit", windowsHide: true }
     );
     zippedWith7z = true;
   } catch {
@@ -531,6 +533,7 @@ async function main() {
       ],
       {
         stdio: "inherit",
+        windowsHide: true,
         env: {
           ...process.env,
           ZIP_SRC: portableDir,
@@ -618,6 +621,7 @@ async function main() {
     execSync(`"${ebBin}" --win msi --x64 --publish never --prepackaged "${portableDir}" --config "${ebConfigPath}"`, {
       cwd: ROOT_DIR,
       stdio: "inherit",
+      windowsHide: true,
     });
 
     buildAndEmbedLocalizedMsiTransforms({

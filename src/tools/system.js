@@ -9,6 +9,7 @@ import { childEnvironment, platformLabel } from "../core/config.js";
 import { buildDefaultHints, discoverLocalSkills, loadGuideState } from "../core/context-discovery.js";
 import { CONTROL_SECURITY_SCHEMES, okResult, toolMeta, truncateText } from "../core/protocol.js";
 import { buildRemoteWorkbenchLinks } from "../core/remote-links.js";
+import { resolveElectronNodeExecPath, shouldInjectElectronRunAsNode } from "../agents/process-utils.js";
 import {
   buildMcpRuntimeInfo,
   consumeJustUpdatedForMcp,
@@ -36,37 +37,124 @@ export {
   resolvePowerShellBinary,
 };
 
-function killSpawnedTree(child, platform) {
+async function reapWindowsDescendantsAsync(rootPid, spawnTimeMs = Date.now()) {
+  const pid = Number(rootPid);
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  const elapsedMs = Math.max(0, Date.now() - Number(spawnTimeMs || Date.now()));
+  const maxAgeMs = Math.min(300_000, elapsedMs + 4000);
+  const psScript = [
+    "$ErrorActionPreference='SilentlyContinue';",
+    "$root=[int]$env:__LMCP_KILL_PID;",
+    "$selfPid=[int]$env:__LMCP_SELF_PID;",
+    "$maxAgeMs=[double]$env:__LMCP_KILL_AGE_MS;",
+    "$cutoff=[DateTime]::UtcNow.AddMilliseconds(-$maxAgeMs);",
+    "$searcher=[wmisearcher]'SELECT ProcessId,ParentProcessId,CreationDate FROM Win32_Process';",
+    "$all=@($searcher.Get());",
+    "$q=New-Object System.Collections.Generic.Queue[int];",
+    "$seen=New-Object System.Collections.Generic.HashSet[int];",
+    "$null=$seen.Add($root);",
+    "$q.Enqueue($root);",
+    "$victims=@();",
+    "while($q.Count -gt 0){",
+    "  $cur=$q.Dequeue();",
+    "  foreach($p in $all){",
+    "    if([int]$p.ParentProcessId -eq $cur){",
+    "      $cid=[int]$p.ProcessId;",
+    "      if($cid -le 4 -or $cid -eq $PID -or $cid -eq $selfPid){ continue }",
+    "      $rawDate=$p.CreationDate;",
+    "      if($rawDate){ try { if([System.Management.ManagementDateTimeConverter]::ToDateTime($rawDate).ToUniversalTime() -lt $cutoff){ continue } } catch {} }",
+    "      if($seen.Add($cid)){ $q.Enqueue($cid); $victims+=$cid; }",
+    "    }",
+    "  }",
+    "}",
+    "for($i=$victims.Count-1; $i -ge 0; $i--){ Stop-Process -Id $victims[$i] -Force -ErrorAction SilentlyContinue }",
+  ].join(" ");
+  try {
+    await execFileAsync(
+      "powershell.exe",
+      ["-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psScript],
+      {
+        windowsHide: true,
+        timeout: 4500,
+        env: {
+          ...childEnvironment(),
+          __LMCP_KILL_PID: String(pid),
+          __LMCP_SELF_PID: String(process.pid),
+          __LMCP_KILL_AGE_MS: String(maxAgeMs),
+        },
+      }
+    );
+  } catch {}
+}
+
+async function killSpawnedTree(child, platform, { spawnTimeMs = Date.now(), childExited = false } = {}) {
   const pid = child?.pid;
   if (!pid) return;
   if (platform === "win32") {
-    try {
-      spawnSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
-        stdio: "ignore",
-        windowsHide: true,
-        timeout: 4000,
-      });
-    } catch {
-      try { child.kill("SIGKILL"); } catch {}
+    if (!childExited) {
+      try {
+        spawnSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+          stdio: "ignore",
+          windowsHide: true,
+          timeout: 4000,
+        });
+      } catch {
+        try { child.kill("SIGKILL"); } catch {}
+      }
     }
+    await reapWindowsDescendantsAsync(pid, spawnTimeMs);
     return;
   }
   try {
     process.kill(-pid, "SIGKILL");
   } catch {
-    try { child.kill("SIGKILL"); } catch {}
+    if (!childExited) {
+      try { child.kill("SIGKILL"); } catch {}
+    }
   }
 }
 
-function spawnCollected(bin, args, { cwd, env, timeoutMs, maxOutputChars, platform }) {
+function detachChildPipes(child, { destroy = false } = {}) {
+  for (const stream of [child?.stdout, child?.stderr]) {
+    if (!stream) continue;
+    try { stream.removeAllListeners("data"); } catch {}
+    if (destroy) {
+      try { stream.destroy(); } catch {}
+    } else {
+      try { stream.resume?.(); } catch {}
+      try { stream.unref?.(); } catch {}
+    }
+  }
+  if (!destroy) {
+    try { child?.unref?.(); } catch {}
+  }
+}
+
+export function spawnCollected(
+  bin,
+  args,
+  {
+    cwd,
+    env,
+    timeoutMs,
+    maxOutputChars,
+    platform = process.platform,
+    windowsVerbatimArguments = false,
+    keepBackground = false,
+    drainTimeoutMs = 150,
+  }
+) {
   return new Promise((resolve, reject) => {
     const maxBytes = Math.max(maxOutputChars * 4, 1024 * 1024);
     const detached = platform !== "win32";
+    const spawnTimeMs = Date.now();
+    const effectiveDrainMs = Math.max(20, Math.min(2000, Number(drainTimeoutMs) || 150));
     const child = spawn(bin, args, {
       cwd,
       env,
       detached,
       windowsHide: true,
+      ...(windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       stdio: ["ignore", "pipe", "pipe"],
     });
 
@@ -77,36 +165,18 @@ function spawnCollected(bin, args, { cwd, env, timeoutMs, maxOutputChars, platfo
     let totalOutBytes = 0;
     let totalErrBytes = 0;
     let timedOut = false;
+    let settled = false;
+    let pipesClosed = false;
+    let exitCodeValue = null;
+    let drainTimer = null;
+    let forceKillTimer = null;
 
-    child.stdout?.on("data", (chunk) => {
-      totalOutBytes += chunk.length;
-      if (outLen < maxBytes) {
-        const take = Math.min(chunk.length, maxBytes - outLen);
-        outChunks.push(take === chunk.length ? chunk : chunk.subarray(0, take));
-        outLen += take;
-      }
-    });
-    child.stderr?.on("data", (chunk) => {
-      totalErrBytes += chunk.length;
-      if (errLen < maxBytes) {
-        const take = Math.min(chunk.length, maxBytes - errLen);
-        errChunks.push(take === chunk.length ? chunk : chunk.subarray(0, take));
-        errLen += take;
-      }
-    });
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killSpawnedTree(child, platform);
-    }, timeoutMs);
-
-    child.once("error", (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-
-    child.once("close", (code) => {
-      clearTimeout(timer);
+    const finalizeAndResolve = (code) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (drainTimer) clearTimeout(drainTimer);
+      if (forceKillTimer) clearTimeout(forceKillTimer);
       const stdoutRaw = Buffer.concat(outChunks).toString("utf8");
       const stderrRaw = Buffer.concat(errChunks).toString("utf8");
       const outTrunc = truncateText(stdoutRaw, maxOutputChars);
@@ -129,13 +199,173 @@ function spawnCollected(bin, args, { cwd, env, timeoutMs, maxOutputChars, platfo
         stdout: outTrunc,
         stderr: errTrunc,
       });
+    };
+
+    child.stdout?.on("data", (chunk) => {
+      totalOutBytes += chunk.length;
+      if (outLen < maxBytes) {
+        const take = Math.min(chunk.length, maxBytes - outLen);
+        outChunks.push(take === chunk.length ? chunk : chunk.subarray(0, take));
+        outLen += take;
+      }
+    });
+    child.stderr?.on("data", (chunk) => {
+      totalErrBytes += chunk.length;
+      if (errLen < maxBytes) {
+        const take = Math.min(chunk.length, maxBytes - errLen);
+        errChunks.push(take === chunk.length ? chunk : chunk.subarray(0, take));
+        errLen += take;
+      }
+    });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      void killSpawnedTree(child, platform, { spawnTimeMs, childExited: exitCodeValue !== null }).then(() => {
+        if (!settled) {
+          detachChildPipes(child, { destroy: true });
+          finalizeAndResolve(124);
+        }
+      });
+      forceKillTimer = setTimeout(() => {
+        if (!settled) {
+          detachChildPipes(child, { destroy: true });
+          finalizeAndResolve(124);
+        }
+      }, 1000);
+      forceKillTimer.unref?.();
+    }, timeoutMs);
+
+    child.once("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (drainTimer) clearTimeout(drainTimer);
+      if (forceKillTimer) clearTimeout(forceKillTimer);
+      reject(err);
+    });
+
+    child.once("exit", (code) => {
+      exitCodeValue = timedOut ? 124 : typeof code === "number" ? code : 1;
+      if (pipesClosed || settled || timedOut) return;
+      drainTimer = setTimeout(() => {
+        drainTimer = null;
+        if (pipesClosed || settled) return;
+        clearTimeout(timer);
+        if (keepBackground) {
+          detachChildPipes(child, { destroy: false });
+          finalizeAndResolve(exitCodeValue);
+        } else {
+          void killSpawnedTree(child, platform, { spawnTimeMs, childExited: true }).then(() => {
+            detachChildPipes(child, { destroy: true });
+            finalizeAndResolve(exitCodeValue);
+          });
+        }
+      }, effectiveDrainMs);
+      drainTimer.unref?.();
+    });
+
+    child.once("close", async (code) => {
+      pipesClosed = true;
+      if (drainTimer) {
+        clearTimeout(drainTimer);
+        drainTimer = null;
+      }
+      if (settled) return;
+      clearTimeout(timer);
+      const resolvedCode = exitCodeValue !== null ? exitCodeValue : code;
+      if (!keepBackground && !timedOut) {
+        await killSpawnedTree(child, platform, { spawnTimeMs, childExited: true });
+      }
+      finalizeAndResolve(resolvedCode);
     });
   });
 }
 
+function quoteWindowsCmdArg(arg) {
+  const s = String(arg ?? "");
+  if (/[\r\n\0]/.test(s)) {
+    throw new Error("Command arguments for Windows batch execution must not contain newlines or NUL bytes.");
+  }
+  if (s === "") return '""';
+  if (!/[\s"&|<>^()%!;,=]/.test(s)) return s;
+  return `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+}
+
+export function buildWindowsCmdCommandLine(executable, cmdArgs = []) {
+  const parts = [executable, ...cmdArgs].map(quoteWindowsCmdArg);
+  return `"${parts.join(" ")}"`;
+}
+
+function isSameExecutablePath(candidate, execPath = process.execPath) {
+  const raw = String(candidate || "").trim();
+  const target = String(execPath || "").trim();
+  if (!raw || !target) return false;
+  try {
+    return path.resolve(raw).toLowerCase() === path.resolve(target).toLowerCase();
+  } catch {
+    return raw.toLowerCase() === target.toLowerCase();
+  }
+}
+
+export function resolveRunCommandInvocation(
+  executable,
+  cmdArgs = [],
+  {
+    platform = process.platform,
+    baseEnv = childEnvironment(),
+    execPath = process.execPath,
+    versions = process.versions,
+    cmdBinary = "",
+    existsSyncFn = existsSync,
+  } = {}
+) {
+  const env = { ...baseEnv };
+  let targetExe = String(executable || "");
+  if (isSameExecutablePath(targetExe, execPath) && shouldInjectElectronRunAsNode(execPath, versions)) {
+    env.ELECTRON_RUN_AS_NODE = "1";
+    if (platform === "darwin") {
+      targetExe = resolveElectronNodeExecPath(targetExe, { platform, existsSyncFn });
+    }
+  }
+  if (platform === "win32" && /\.(?:cmd|bat)$/i.test(targetExe)) {
+    const cmdBin = cmdBinary || resolveCmdBinary({ env }).bin;
+    return {
+      bin: cmdBin,
+      args: ["/d", "/s", "/c", buildWindowsCmdCommandLine(targetExe, cmdArgs)],
+      env,
+      windowsVerbatimArguments: true,
+    };
+  }
+  return {
+    bin: targetExe,
+    args: [...cmdArgs],
+    env,
+    windowsVerbatimArguments: false,
+  };
+}
+
+function resolveWindowsBatchFallback(executable, env) {
+  const raw = String(executable || "").trim();
+  if (!raw || path.extname(raw)) return "";
+  try {
+    const res = spawnSync("where.exe", [raw], {
+      timeout: 2000,
+      windowsHide: true,
+      encoding: "utf8",
+      env,
+    });
+    if (res && res.status === 0 && res.stdout) {
+      const lines = String(res.stdout).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+      const batchMatch = lines.find((line) => /\.(?:cmd|bat)$/i.test(line));
+      if (batchMatch) return batchMatch;
+    }
+  } catch {}
+  return "";
+}
+
 export async function runPowerShell(
   script,
-  { config, cwd, timeoutMs, env = {}, sta = false, edition = "auto" } = {}
+  { config, cwd, timeoutMs, env = {}, sta = false, edition = "auto", startProcessWindowStyle = "Hidden", keepBackground = false } = {}
 ) {
   if (config.state.platform !== "win32") {
     throw new Error("PowerShell automation is only supported on Windows. Use run_shell on macOS/Linux.");
@@ -165,9 +395,13 @@ export async function runPowerShell(
   const bomScript = `\uFEFF${String(script ?? "")}\r\n`;
   await writeFile(tempScriptPath, bomScript, "utf8");
 
+  const defaultWinStyle = /^[A-Za-z]+$/.test(String(startProcessWindowStyle || ""))
+    ? `$PSDefaultParameterValues['Start-Process:WindowStyle'] = '${startProcessWindowStyle}'; `
+    : "";
   const bootstrap =
     "[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false); " +
     "$PSDefaultParameterValues['*:Encoding'] = 'utf8'; " +
+    defaultWinStyle +
     "$global:LASTEXITCODE = 0; " +
     "& $env:__LOCAL_MCP_PS1; " +
     "if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }";
@@ -177,6 +411,8 @@ export async function runPowerShell(
     "-NoLogo",
     "-NoProfile",
     "-NonInteractive",
+    "-WindowStyle",
+    "Hidden",
     "-ExecutionPolicy",
     "Bypass",
     "-Command",
@@ -190,6 +426,7 @@ export async function runPowerShell(
       timeoutMs: effectiveTimeout,
       maxOutputChars: config.state.maxCommandOutputChars,
       platform: "win32",
+      keepBackground: Boolean(keepBackground),
     });
     return {
       shell: psInfo.edition,
@@ -201,7 +438,7 @@ export async function runPowerShell(
   }
 }
 
-export async function runCmdShell(script, { config, cwd, timeoutMs, env = {} } = {}) {
+export async function runCmdShell(script, { config, cwd, timeoutMs, env = {}, keepBackground = false } = {}) {
   if (config.state.platform !== "win32") {
     throw new Error("CMD shell is only supported on Windows.");
   }
@@ -225,6 +462,7 @@ export async function runCmdShell(script, { config, cwd, timeoutMs, env = {} } =
       timeoutMs: effectiveTimeout,
       maxOutputChars: config.state.maxCommandOutputChars,
       platform: "win32",
+      keepBackground: Boolean(keepBackground),
     });
     return {
       shell: "cmd",
@@ -236,7 +474,7 @@ export async function runCmdShell(script, { config, cwd, timeoutMs, env = {} } =
   }
 }
 
-export async function runGitBashShell(script, { config, cwd, timeoutMs, env = {} } = {}) {
+export async function runGitBashShell(script, { config, cwd, timeoutMs, env = {}, keepBackground = false } = {}) {
   if (config.state.platform !== "win32") {
     throw new Error("Git Bash shell override is only supported on Windows.");
   }
@@ -268,6 +506,7 @@ export async function runGitBashShell(script, { config, cwd, timeoutMs, env = {}
       timeoutMs: effectiveTimeout,
       maxOutputChars: config.state.maxCommandOutputChars,
       platform: "win32",
+      keepBackground: Boolean(keepBackground),
     });
     return {
       shell: "gitbash",
@@ -279,7 +518,7 @@ export async function runGitBashShell(script, { config, cwd, timeoutMs, env = {}
   }
 }
 
-export async function runPosixShell(script, { config, cwd, timeoutMs, env = {} } = {}) {
+export async function runPosixShell(script, { config, cwd, timeoutMs, env = {}, keepBackground = false } = {}) {
   const effectiveTimeout = Math.min(Math.max(Number(timeoutMs ?? config.state.commandTimeoutMs) || 15000, 1000), 120000);
   const workDir = cwd || config.state.allowedRoots[0] || config.state.cwd;
   const { bin, shell } = resolvePosixShellBinary();
@@ -299,6 +538,7 @@ export async function runPosixShell(script, { config, cwd, timeoutMs, env = {} }
     timeoutMs: effectiveTimeout,
     maxOutputChars: config.state.maxCommandOutputChars,
     platform: config.state.platform,
+    keepBackground: Boolean(keepBackground),
   });
   return {
     shell,
@@ -809,6 +1049,7 @@ export function createSystemTools({ config, auth, audit = null, agentHub = null,
             enum: ["auto", "pwsh", "powershell", "cmd", "gitbash"],
           },
           timeoutMs: { type: "integer", minimum: 1000, maximum: 120000 },
+          keep_background: { type: "boolean" },
           control_pin: { type: "string" },
         },
         required: ["command"],
@@ -826,6 +1067,7 @@ export function createSystemTools({ config, auth, audit = null, agentHub = null,
         const rawCwd = args.cwd || args.workdir || config.state.allowedRoots[0] || ".";
         const workDir = await config.resolveAllowedPath(rawCwd, { mustExist: true });
         const script = String(args.command || "");
+        const keepBackground = Boolean(args.keep_background);
         const requestedShell = args.shell !== undefined
           ? normalizeDefaultShell(args.shell)
           : normalizeDefaultShell(config.state.defaultShell);
@@ -835,23 +1077,24 @@ export function createSystemTools({ config, auth, audit = null, agentHub = null,
           if (args.shell !== undefined && requestedShell !== "auto") {
             throw new Error(`Shell "${requestedShell}" is only supported on Windows.`);
           }
-          payload = await runPosixShell(script, { config, cwd: workDir, timeoutMs: args.timeoutMs });
+          payload = await runPosixShell(script, { config, cwd: workDir, timeoutMs: args.timeoutMs, keepBackground });
         } else if (requestedShell === "gitbash") {
-          payload = await runGitBashShell(script, { config, cwd: workDir, timeoutMs: args.timeoutMs });
+          payload = await runGitBashShell(script, { config, cwd: workDir, timeoutMs: args.timeoutMs, keepBackground });
         } else if (requestedShell === "cmd") {
-          payload = await runCmdShell(script, { config, cwd: workDir, timeoutMs: args.timeoutMs });
+          payload = await runCmdShell(script, { config, cwd: workDir, timeoutMs: args.timeoutMs, keepBackground });
         } else if (requestedShell === "powershell" || requestedShell === "pwsh") {
-          payload = await runPowerShell(script, { config, cwd: workDir, timeoutMs: args.timeoutMs, edition: requestedShell });
+          payload = await runPowerShell(script, { config, cwd: workDir, timeoutMs: args.timeoutMs, edition: requestedShell, keepBackground });
         } else {
           const active = resolveActiveShellInfo(config.state, { shellOverride: "auto" });
           if (active.activeShell === "cmd") {
-            payload = await runCmdShell(script, { config, cwd: workDir, timeoutMs: args.timeoutMs });
+            payload = await runCmdShell(script, { config, cwd: workDir, timeoutMs: args.timeoutMs, keepBackground });
           } else {
             payload = await runPowerShell(script, {
               config,
               cwd: workDir,
               timeoutMs: args.timeoutMs,
               edition: active.activeShell === "powershell" ? "powershell" : "pwsh",
+              keepBackground,
             });
           }
         }
@@ -872,6 +1115,7 @@ export function createSystemTools({ config, auth, audit = null, agentHub = null,
           },
           cwd: { type: "string" },
           timeoutMs: { type: "integer", minimum: 1000, maximum: 120000 },
+          keep_background: { type: "boolean" },
           control_pin: { type: "string" },
         },
         required: ["command"],
@@ -890,42 +1134,48 @@ export function createSystemTools({ config, auth, audit = null, agentHub = null,
         }
         const workDir = await config.resolveAllowedPath(args.cwd || config.state.allowedRoots[0] || ".", { mustExist: true });
         const timeoutMs = Math.min(Math.max(Number(args.timeoutMs ?? config.state.commandTimeoutMs) || 15000, 1000), 120000);
+        const keepBackground = Boolean(args.keep_background);
 
-        let result;
+        const execSpec = resolveRunCommandInvocation(executable, cmdArgs, {
+          platform: config.state.platform,
+        });
+        const spawnOpts = {
+          cwd: workDir,
+          env: execSpec.env,
+          timeoutMs,
+          maxOutputChars: config.state.maxCommandOutputChars,
+          platform: config.state.platform,
+          windowsVerbatimArguments: execSpec.windowsVerbatimArguments,
+          keepBackground,
+        };
+        let spawned;
         try {
-          const out = await execFileAsync(executable, cmdArgs, {
-            cwd: workDir,
-            timeout: timeoutMs,
-            maxBuffer: Math.max(config.state.maxCommandOutputChars * 4, 1024 * 1024),
-            env: childEnvironment(),
+          spawned = await spawnCollected(execSpec.bin, execSpec.args, spawnOpts);
+        } catch (err) {
+          const fallbackBatch =
+            config.state.platform === "win32" && err?.code === "ENOENT" && !execSpec.windowsVerbatimArguments
+              ? resolveWindowsBatchFallback(executable, execSpec.env)
+              : "";
+          if (!fallbackBatch) throw err;
+          const retrySpec = resolveRunCommandInvocation(fallbackBatch, cmdArgs, {
+            platform: "win32",
+            baseEnv: execSpec.env,
           });
-          result = {
-            command: args.command,
-            cwd: workDir,
-            exitCode: 0,
-            stdout: truncateText(out.stdout ?? "", config.state.maxCommandOutputChars),
-            stderr: truncateText(out.stderr ?? "", config.state.maxCommandOutputChars),
-          };
-        } catch (error) {
-          if (error && typeof error === "object" && "stdout" in error) {
-            const timedOut = Boolean(error.killed || error.code === "ETIMEDOUT");
-            const bufferTruncated = error.code === "ERR_CHILD_PROCESS_MAXBUFFER_EXCEEDED";
-            const fallbackStderr =
-              error.stderr ||
-              (timedOut ? `Command timed out after ${timeoutMs}ms.` : String(error.message ?? ""));
-            result = {
-              command: args.command,
-              cwd: workDir,
-              exitCode: timedOut ? 124 : typeof error.code === "number" ? error.code : 1,
-              ...(timedOut ? { timedOut: true } : {}),
-              ...(bufferTruncated ? { bufferTruncated: true } : {}),
-              stdout: truncateText(error.stdout ?? "", config.state.maxCommandOutputChars),
-              stderr: truncateText(fallbackStderr, config.state.maxCommandOutputChars),
-            };
-          } else {
-            throw error;
-          }
+          spawned = await spawnCollected(retrySpec.bin, retrySpec.args, {
+            ...spawnOpts,
+            env: retrySpec.env,
+            windowsVerbatimArguments: retrySpec.windowsVerbatimArguments,
+          });
         }
+        const result = {
+          command: args.command,
+          cwd: workDir,
+          exitCode: spawned.exitCode,
+          ...(spawned.timedOut ? { timedOut: true } : {}),
+          ...(spawned.bufferTruncated ? { bufferTruncated: true } : {}),
+          stdout: spawned.stdout,
+          stderr: spawned.stderr,
+        };
         return okResult(JSON.stringify(result), result);
       },
     },
@@ -946,7 +1196,7 @@ export function createSystemTools({ config, auth, audit = null, agentHub = null,
         const outFile = path.join(config.state.artifactDir, `screenshot-${Date.now()}.png`);
         try {
           if (config.state.platform === "darwin") {
-            await execFileAsync("screencapture", ["-x", outFile], { timeout: 15000 });
+            await execFileAsync("screencapture", ["-x", outFile], { timeout: 15000, windowsHide: true });
           } else if (config.state.platform === "win32") {
             const capRes = await runPowerShell(
               `
@@ -990,6 +1240,7 @@ $bitmap.Dispose()
         type: "object",
         properties: {
           target: { type: "string", minLength: 1 },
+          background: { type: "boolean" },
           control_pin: { type: "string" },
         },
         required: ["target"],
@@ -1007,22 +1258,30 @@ $bitmap.Dispose()
           : rawTarget.includes("/") || rawTarget.includes("\\") || rawTarget.startsWith(".") || rawTarget.startsWith("~")
           ? await config.resolveAllowedPath(rawTarget, { mustExist: true })
           : rawTarget;
+        const background = Boolean(args.background);
 
         if (config.state.platform === "darwin") {
-          await execFileAsync("open", [resolvedTarget], { timeout: 10000 });
+          const openArgs = background ? ["-g", resolvedTarget] : [resolvedTarget];
+          await execFileAsync("open", openArgs, { timeout: 10000, windowsHide: true });
         } else if (config.state.platform === "win32") {
-          const openRes = await runPowerShell("$ErrorActionPreference = 'Stop'; Start-Process -FilePath $env:LOCAL_MCP_OPEN_TARGET", {
-            config,
-            timeoutMs: 10000,
-            env: { LOCAL_MCP_OPEN_TARGET: resolvedTarget },
-          });
+          const winStyle = background ? "Minimized" : "Normal";
+          const openRes = await runPowerShell(
+            `$ErrorActionPreference = 'Stop'; Start-Process -FilePath $env:LOCAL_MCP_OPEN_TARGET -WindowStyle ${winStyle}`,
+            {
+              config,
+              timeoutMs: 10000,
+              startProcessWindowStyle: winStyle,
+              keepBackground: true,
+              env: { LOCAL_MCP_OPEN_TARGET: resolvedTarget },
+            }
+          );
           if (openRes.exitCode !== 0) {
             throw new Error(openRes.stderr.text || "Failed to open target.");
           }
         } else {
-          await execFileAsync("xdg-open", [resolvedTarget], { timeout: 10000 });
+          await execFileAsync("xdg-open", [resolvedTarget], { timeout: 10000, windowsHide: true });
         }
-        const payload = { ok: true, target: resolvedTarget };
+        const payload = { ok: true, target: resolvedTarget, ...(background ? { background: true } : {}) };
         return okResult(JSON.stringify(payload), payload);
       },
     },
@@ -1052,6 +1311,7 @@ $bitmap.Dispose()
         const out = await execFileAsync("osascript", lineArgs, {
           timeout: timeoutMs,
           maxBuffer: Math.max(config.state.maxCommandOutputChars * 4, 1024 * 1024),
+          windowsHide: true,
         });
         const payload = {
           exitCode: 0,
@@ -1071,6 +1331,7 @@ $bitmap.Dispose()
           script: { type: "string", minLength: 1 },
           cwd: { type: "string" },
           timeoutMs: { type: "integer", minimum: 1000, maximum: 120000 },
+          keep_background: { type: "boolean" },
           control_pin: { type: "string" },
         },
         required: ["script"],
@@ -1092,6 +1353,7 @@ $bitmap.Dispose()
           config,
           cwd: workDir,
           timeoutMs: args.timeoutMs,
+          keepBackground: Boolean(args.keep_background),
         });
         return okResult(JSON.stringify(payload), payload);
       },

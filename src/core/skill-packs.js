@@ -140,6 +140,7 @@ function syncMacCalendarAdd(ev, calendarName = "") {
   const out = execFileSync("/usr/bin/osascript", ["-l", "JavaScript", "-e", jxa], {
     encoding: "utf8",
     timeout: 12000,
+    windowsHide: true,
     env: {
       ...process.env,
       __LOCALMCP_CAL_PAYLOAD: JSON.stringify({ ...ev, calendarName }),
@@ -184,6 +185,7 @@ function queryMacCalendarEvents(fromDate, toDate) {
   const out = execFileSync("/usr/bin/osascript", ["-l", "JavaScript", "-e", jxa], {
     encoding: "utf8",
     timeout: 12000,
+    windowsHide: true,
     env: {
       ...process.env,
       __LOCALMCP_CAL_WIN: JSON.stringify({ from: fromDate.toISOString(), to: toDate.toISOString() }),
@@ -209,6 +211,7 @@ function removeMacCalendarEvent(nativeUid) {
   const out = execFileSync("/usr/bin/osascript", ["-l", "JavaScript", "-e", jxa], {
     encoding: "utf8",
     timeout: 10000,
+    windowsHide: true,
     env: { ...process.env, __LOCALMCP_CAL_UID: String(nativeUid) },
   });
   return Boolean(JSON.parse(out.trim()).removed);
@@ -276,7 +279,7 @@ function openSystemCalendarFile(icsPath) {
     return true;
   }
   if (process.platform === "darwin") {
-    execFileSync("/usr/bin/open", [icsPath], { timeout: 6000 });
+    execFileSync("/usr/bin/open", [icsPath], { timeout: 6000, windowsHide: true });
     return true;
   }
   return false;

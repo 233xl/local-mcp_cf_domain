@@ -4875,6 +4875,7 @@ class RuntimeManager extends EventEmitter {
       try {
         const { stdout } = await execFileAsync("ps", ["-A", "-o", "pid=,args="], {
           timeout: 4000,
+          windowsHide: true,
         });
         for (const rawLine of String(stdout || "").split(/\r?\n/)) {
           const line = rawLine.trim();

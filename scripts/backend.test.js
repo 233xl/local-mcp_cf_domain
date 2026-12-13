@@ -17491,6 +17491,302 @@ test("Multi-instance desktop isolation, port conflict classification, and fixed-
   takeover.lease.release();
 });
 
+test("Issue #17: repo-wide windowsHide:true gate, run_command .cmd/bat & Electron isolation, code_diagnostics, and PowerShell hidden defaults", async (t) => {
+  // 1. Static gate across every JS/CJS/MJS file in src/, desktop/, bin/ referencing child_process
+  const walkCodeFiles = async (dirPath, out = []) => {
+    for (const entry of await readdir(dirPath, { withFileTypes: true })) {
+      if (["renderer-dist", "renderer-src", "node_modules", ".generated"].includes(entry.name)) continue;
+      const full = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) await walkCodeFiles(full, out);
+      else if (/\.(?:js|cjs|mjs)$/.test(entry.name)) out.push(full);
+    }
+    return out;
+  };
+  const extractParenBody = (src, openIdx) => {
+    let depth = 0;
+    let quote = "";
+    let esc = false;
+    for (let i = openIdx; i < src.length; i += 1) {
+      const ch = src[i];
+      if (esc) {
+        esc = false;
+        continue;
+      }
+      if (quote) {
+        if (ch === "\\") {
+          esc = true;
+          continue;
+        }
+        if (ch === quote) quote = "";
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") {
+        quote = ch;
+        continue;
+      }
+      if (ch === "/" && src[i + 1] === "/") {
+        while (i < src.length && src[i] !== "\n") i += 1;
+        continue;
+      }
+      if (ch === "/" && src[i + 1] === "*") {
+        i += 2;
+        while (i < src.length && !(src[i] === "*" && src[i + 1] === "/")) i += 1;
+        i += 1;
+        continue;
+      }
+      if (ch === "(") depth += 1;
+      else if (ch === ")") {
+        depth -= 1;
+        if (depth === 0) return src.slice(openIdx, i + 1);
+      }
+    }
+    return src.slice(openIdx);
+  };
+  const callRe = /(?<![.\w$])(spawn|spawnSync|execFile|execFileSync|exec|execSync|execFileAsync|execAsync)\s*\(/g;
+  const codeFiles = [
+    ...(await walkCodeFiles(path.join(root, "src"))),
+    ...(await walkCodeFiles(path.join(root, "desktop"))),
+    ...(await walkCodeFiles(path.join(root, "bin"))),
+  ];
+  const violations = [];
+  for (const filePath of codeFiles) {
+    const src = await readFile(filePath, "utf8");
+    if (!/(?:node:)?child_process/.test(src)) continue;
+    const lines = src.split(/\r?\n/);
+    let match;
+    callRe.lastIndex = 0;
+    while ((match = callRe.exec(src)) !== null) {
+      const lineNum = src.slice(0, match.index).split(/\r?\n/).length;
+      const lineText = lines[lineNum - 1] || "";
+      if (/^\s*(?:\/\/|\*)/.test(lineText)) continue;
+      const prev = src.slice(Math.max(0, match.index - 24), match.index);
+      if (/\bfunction\s+$/.test(prev) || /(?:\bdb|sqlite)\s*\.\s*$/.test(prev)) continue;
+      const openIdx = src.indexOf("(", match.index);
+      const callBody = extractParenBody(src, openIdx);
+      if (/windowsHide\s*:\s*false/.test(callBody) || !/windowsHide\s*:\s*true/.test(callBody)) {
+        violations.push(`${path.relative(root, filePath)}:${lineNum} (${match[1]})`);
+      }
+    }
+  }
+  assert.deepEqual(violations, [], `Missing or false windowsHide in child_process calls: ${violations.join(", ")}`);
+
+  // 2. Contract assertions for PowerShell -WindowStyle Hidden, open_target foreground/background boundary, and cua-push
+  const systemSrc = await readFile(path.join(root, "src", "tools", "system.js"), "utf8");
+  assert.match(systemSrc, /"-WindowStyle",\s*"Hidden",\s*"-ExecutionPolicy",\s*"Bypass",\s*"-Command"/);
+  assert.match(systemSrc, /Start-Process:WindowStyle/);
+  const openStart = systemSrc.indexOf('name: "open_target"');
+  const openEnd = systemSrc.indexOf('name: "run_applescript"', openStart);
+  assert.ok(openStart > 0 && openEnd > openStart);
+  const openTargetBlock = systemSrc.slice(openStart, openEnd);
+  assert.match(openTargetBlock, /keepBackground:\s*true/);
+  assert.match(openTargetBlock, /background\s*\?\s*"Minimized"\s*:\s*"Normal"/);
+  assert.match(openTargetBlock, /background\s*\?\s*\["-g",\s*resolvedTarget\]\s*:\s*\[resolvedTarget\]/);
+  const cuaPushSrc = await readFile(path.join(root, "src", "agents", "cua-push.js"), "utf8");
+  assert.doesNotMatch(cuaPushSrc, /windowsHide\s*:\s*false/);
+
+  // 3. resolveRunCommandInvocation & buildDiagnosticExecution unit assertions (incl. macOS LSUIElement Helper)
+  const { buildWindowsCmdCommandLine, resolveRunCommandInvocation, runPowerShell, spawnCollected } = await import("../src/tools/system.js");
+  const { buildDiagnosticExecution } = await import("../src/tools/diagnostics.js");
+
+  assert.throws(() => buildWindowsCmdCommandLine("npm.cmd", ["ok", "bad\ncmd"]), /newlines or NUL/);
+  const winCmdLine = buildWindowsCmdCommandLine("C:\\Program Files\\Tool\\tool.cmd", ["hello world", "a&calc"]);
+  assert.match(winCmdLine, /^".*"$/);
+  const batSpec = resolveRunCommandInvocation("npm.cmd", ["--version"], {
+    platform: "win32",
+    cmdBinary: "C:\\Windows\\System32\\cmd.exe",
+    baseEnv: { PATH: process.env.PATH || "" },
+  });
+  assert.equal(batSpec.bin, "C:\\Windows\\System32\\cmd.exe");
+  assert.deepEqual(batSpec.args.slice(0, 3), ["/d", "/s", "/c"]);
+  assert.equal(batSpec.windowsVerbatimArguments, true);
+
+  const fakeWinExe = "C:\\Users\\Alice\\AppData\\Local\\Programs\\LocalMCP\\LocalMCP.exe";
+  const nodeDiagSpec = buildDiagnosticExecution([fakeWinExe, "tsc.js", "--noEmit"], {
+    baseEnv: {},
+    execPath: fakeWinExe,
+    versions: { electron: "45.6.0" },
+    platform: "win32",
+  });
+  assert.equal(nodeDiagSpec.env.ELECTRON_RUN_AS_NODE, "1");
+  const fakeMacExe = "/Applications/LocalMCP.app/Contents/MacOS/LocalMCP";
+  const fakeMacHelper = "/Applications/LocalMCP.app/Contents/Frameworks/LocalMCP Helper.app/Contents/MacOS/LocalMCP Helper";
+  const macDiagSpec = buildDiagnosticExecution([fakeMacExe, "eslint.js", "."], {
+    baseEnv: {},
+    execPath: fakeMacExe,
+    versions: { electron: "45.6.0" },
+    platform: "darwin",
+    existsSyncFn: (p) => p === fakeMacHelper,
+  });
+  assert.equal(macDiagSpec.bin, fakeMacHelper);
+  assert.equal(macDiagSpec.env.ELECTRON_RUN_AS_NODE, "1");
+  const pyDiagSpec = buildDiagnosticExecution(["python", "-m", "ruff"], {
+    baseEnv: {},
+    execPath: fakeWinExe,
+    versions: { electron: "45.6.0" },
+    platform: "win32",
+  });
+  assert.equal(pyDiagSpec.env.ELECTRON_RUN_AS_NODE, undefined);
+
+  const runCmdSelfSpec = resolveRunCommandInvocation(fakeWinExe, ["-e", "1"], {
+    platform: "win32",
+    baseEnv: {},
+    execPath: fakeWinExe,
+    versions: { electron: "45.6.0" },
+  });
+  assert.equal(runCmdSelfSpec.env.ELECTRON_RUN_AS_NODE, "1");
+  const macRunCmdSelfSpec = resolveRunCommandInvocation(fakeMacExe, ["-e", "1"], {
+    platform: "darwin",
+    baseEnv: {},
+    execPath: fakeMacExe,
+    versions: { electron: "45.6.0" },
+    existsSyncFn: (p) => p === fakeMacHelper,
+  });
+  assert.equal(macRunCmdSelfSpec.bin, fakeMacHelper);
+  assert.equal(macRunCmdSelfSpec.env.ELECTRON_RUN_AS_NODE, "1");
+
+  // 4. Live execution tests (Windows .bat / SAFE_EXECUTABLES npm.cmd / runPowerShell default WindowStyle / code_diagnostics)
+  const dir = await temporary(t);
+  const cfg = createRuntimeConfig({
+    cwd: dir,
+    env: { SECRET_KEY: randomUUID(), ALLOW_SHELL: "1", ALLOW_UNSAFE_SHELL: "0" },
+  });
+  const unsafeCfg = createRuntimeConfig({
+    cwd: dir,
+    env: { SECRET_KEY: randomUUID(), ALLOW_SHELL: "1", ALLOW_UNSAFE_SHELL: "1" },
+  });
+  const regSafe = createToolRegistry({
+    config: cfg,
+    auth: createAuthService({ config: cfg }),
+    audit: createAuditLogger({ auditDir: cfg.state.auditDir }),
+    agentHub: createAgentHub({ baseDir: path.join(dir, "hub-safe"), defaultCwd: dir, providers: new Map() }),
+  });
+  const regUnsafe = createToolRegistry({
+    config: unsafeCfg,
+    auth: createAuthService({ config: unsafeCfg }),
+    audit: createAuditLogger({ auditDir: unsafeCfg.state.auditDir }),
+    agentHub: createAgentHub({ baseDir: path.join(dir, "hub-unsafe"), defaultCwd: dir, providers: new Map() }),
+  });
+
+  if (process.platform === "win32") {
+    const npmSafe = await regSafe.callTool(
+      { params: { name: "run_command", arguments: { command: ["npm.cmd", "--version"] } } },
+      { kind: "secret-key" }
+    );
+    assert.equal(npmSafe.isError, undefined, JSON.stringify(npmSafe));
+    assert.equal(npmSafe.structuredContent.exitCode, 0);
+    assert.match(npmSafe.structuredContent.stdout.text.trim(), /^\d+\.\d+\.\d+/);
+
+    const printerPath = path.join(dir, "echo-argv.js");
+    const batPath = path.join(dir, "space test.bat");
+    await writeFile(printerPath, "console.log(JSON.stringify(process.argv.slice(2)));", "utf8");
+    await writeFile(batPath, `@echo off\r\n"${process.execPath}" "${printerPath}" %*\r\n`, "utf8");
+    const batRes = await regUnsafe.callTool(
+      { params: { name: "run_command", arguments: { command: [batPath, "hello world", "a&echo_safe"] } } },
+      { kind: "secret-key" }
+    );
+    assert.equal(batRes.isError, undefined, JSON.stringify(batRes));
+    assert.equal(batRes.structuredContent.exitCode, 0);
+    assert.deepEqual(JSON.parse(batRes.structuredContent.stdout.text.trim()), ["hello world", "a&echo_safe"]);
+
+    const psHidden = await runPowerShell("Write-Output $PSDefaultParameterValues['Start-Process:WindowStyle']", { config: unsafeCfg });
+    assert.equal(psHidden.exitCode, 0);
+    assert.equal(psHidden.stdout.text.trim(), "Hidden");
+
+    const psUnset = await runPowerShell("Write-Output ([string]$PSDefaultParameterValues['Start-Process:WindowStyle'])", {
+      config: unsafeCfg,
+      startProcessWindowStyle: "",
+    });
+    assert.equal(psUnset.exitCode, 0);
+    assert.equal(psUnset.stdout.text.trim(), "");
+  }
+
+  // 5. Cross-platform child lifecycle: drain window reaps inherited-pipe & redirected-output orphans vs keep_background:true preserves them
+  const isPidUp = (pid) => {
+    if (!pid || pid <= 0) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const bgChildScript = path.join(dir, "bg-child.js");
+  await writeFile(
+    bgChildScript,
+    "const net = require('node:net'); const s = net.createServer().listen(0, '127.0.0.1', () => { console.log('CHILD_PID=' + process.pid); }); setTimeout(() => { s.close(); }, 30000);",
+    "utf8"
+  );
+  const inheritLauncher = path.join(dir, "launch-inherit.js");
+  await writeFile(
+    inheritLauncher,
+    `const { spawn } = require('node:child_process'); const c = spawn(process.execPath, [${JSON.stringify(bgChildScript)}], { detached: true, windowsHide: true, stdio: ['ignore', 'inherit', 'inherit'] }); c.unref(); setTimeout(() => process.exit(7), 220);`,
+    "utf8"
+  );
+  const redirLog = path.join(dir, "redir.log");
+  const redirLauncher = path.join(dir, "launch-redir.js");
+  await writeFile(
+    redirLauncher,
+    `const fs = require('node:fs'), { spawn } = require('node:child_process'); const fd = fs.openSync(${JSON.stringify(redirLog)}, 'w'); const c = spawn(process.execPath, [${JSON.stringify(bgChildScript)}], { detached: true, windowsHide: true, stdio: ['ignore', fd, fd] }); console.log('REDIR_PID=' + c.pid); c.unref(); setTimeout(() => process.exit(0), 120);`,
+    "utf8"
+  );
+
+  const leakInheritRes = await regUnsafe.callTool(
+    { params: { name: "run_command", arguments: { command: [process.execPath, inheritLauncher], timeoutMs: 8000 } } },
+    { kind: "secret-key" }
+  );
+  assert.equal(leakInheritRes.structuredContent.timedOut, undefined, "Inherited-pipe grandchild must not stall until timeout");
+  assert.equal(leakInheritRes.structuredContent.exitCode, 7);
+  const leakedInheritPid = Number((leakInheritRes.structuredContent.stdout.text.match(/CHILD_PID=(\d+)/) || [])[1] || 0);
+  assert.ok(leakedInheritPid > 0, "Expected grandchild PID from inherited stdout");
+  assert.equal(isPidUp(leakedInheritPid), false, "Inherited-pipe grandchild must be reaped after drain window");
+
+  const leakRedirRes = await regUnsafe.callTool(
+    { params: { name: "run_command", arguments: { command: [process.execPath, redirLauncher], timeoutMs: 8000 } } },
+    { kind: "secret-key" }
+  );
+  assert.equal(leakRedirRes.structuredContent.exitCode, 0);
+  const leakedRedirPid = Number((leakRedirRes.structuredContent.stdout.text.match(/REDIR_PID=(\d+)/) || [])[1] || 0);
+  assert.ok(leakedRedirPid > 0);
+  assert.equal(isPidUp(leakedRedirPid), false, "Redirected-output orphan must be reaped when keep_background is false");
+
+  // With keep_background: true via run_command (and spawnCollected helper), background child stays alive and command returns immediately
+  const liveBgPids = [];
+  t.after(() => {
+    for (const p of liveBgPids) {
+      try { process.kill(p, "SIGKILL"); } catch {}
+    }
+  });
+  const keepRes = await regUnsafe.callTool(
+    {
+      params: {
+        name: "run_command",
+        arguments: { command: [process.execPath, inheritLauncher], timeoutMs: 8000, keep_background: true },
+      },
+    },
+    { kind: "secret-key" }
+  );
+  assert.equal(keepRes.structuredContent.timedOut, undefined);
+  assert.equal(keepRes.structuredContent.exitCode, 7);
+  const keptPid = Number((keepRes.structuredContent.stdout.text.match(/CHILD_PID=(\d+)/) || [])[1] || 0);
+  if (keptPid > 0) liveBgPids.push(keptPid);
+  assert.ok(keptPid > 0 && isPidUp(keptPid), "keep_background: true must keep spawned child alive");
+
+  // Verify open_target foreground / background routing and keepBackground behavior on current OS copy & registry
+  const openTool = regSafe.descriptors.find((d) => d.name === "open_target");
+  assert.equal(openTool?.inputSchema?.properties?.background?.type, "boolean");
+  assert.equal(regSafe.descriptors.find((d) => d.name === "run_command")?.inputSchema?.properties?.keep_background?.type, "boolean");
+  assert.equal(regUnsafe.descriptors.find((d) => d.name === "run_shell")?.inputSchema?.properties?.keep_background?.type, "boolean");
+  assert.equal(regUnsafe.descriptors.find((d) => d.name === "run_powershell")?.inputSchema?.properties?.keep_background?.type, "boolean");
+
+  const diagRes = await regSafe.callTool(
+    { params: { name: "code_diagnostics", arguments: { path: dir } } },
+    { kind: "secret-key" }
+  );
+  assert.equal(diagRes.isError, undefined);
+  assert.equal(diagRes.structuredContent.path, await realpath(dir));
+});
+
+
 
 
 

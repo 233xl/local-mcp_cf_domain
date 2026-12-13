@@ -963,6 +963,7 @@ async function searchViaMdfind({
       const { stdout } = await execFileAsync(mdfindBin, ["-onlyin", rootDir, spec.predicate], {
         maxBuffer: 16 * 1024 * 1024,
         timeout: 4000,
+        windowsHide: true,
       });
       const lines = stdout.split(/\r?\n/).filter(Boolean);
       const items = [];
@@ -1079,6 +1080,7 @@ export async function searchViaLocate({
       const { stdout } = await execFileAsync(bin, ["-i", "-l", String(fetchLimit + 1), "--", prefix], {
         maxBuffer: 16 * 1024 * 1024,
         timeout: 4000,
+        windowsHide: true,
       });
       const allLines = stdout.split(/\r?\n/).filter(Boolean);
       const lines = allLines.slice(0, fetchLimit);

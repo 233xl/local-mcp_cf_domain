@@ -425,7 +425,7 @@ export function createShellManager({ config }) {
       killChildProcessesWindows(entry.pid);
     } else {
       try {
-        const child = execFile("pkill", ["-INT", "-P", String(entry.pid)], { timeout: 2000 }, () => {});
+        const child = execFile("pkill", ["-INT", "-P", String(entry.pid)], { timeout: 2000, windowsHide: true }, () => {});
         child.unref?.();
       } catch {
         try { entry.proc.kill("SIGINT"); } catch {}

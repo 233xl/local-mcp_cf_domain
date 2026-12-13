@@ -197,7 +197,7 @@ export function launchProjectIdeWindow({ executable = "", cwd = "" } = {}) {
     const child = spawn(exe, [path.resolve(dir)], {
       detached: true,
       stdio: "ignore",
-      windowsHide: false,
+      windowsHide: true,
       ...(useShell ? { shell: true } : {}),
     });
     child.unref?.();

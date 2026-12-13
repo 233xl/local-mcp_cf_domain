@@ -3,18 +3,42 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
+import { resolveElectronNodeExecPath, shouldInjectElectronRunAsNode } from "../agents/process-utils.js";
 import { CONTROL_SECURITY_SCHEMES, okResult, toolMeta } from "../core/protocol.js";
 
 const execFileAsync = promisify(execFile);
 const MAX_DIAGNOSTICS = 200;
 
+export function buildDiagnosticExecution(
+  argv,
+  {
+    baseEnv = childEnvironment(),
+    execPath = process.execPath,
+    versions = process.versions,
+    platform = process.platform,
+    existsSyncFn = existsSync,
+  } = {}
+) {
+  const env = { ...baseEnv };
+  let bin = String(argv?.[0] ?? "");
+  if (bin === execPath && shouldInjectElectronRunAsNode(execPath, versions)) {
+    env.ELECTRON_RUN_AS_NODE = "1";
+    if (platform === "darwin") {
+      bin = resolveElectronNodeExecPath(bin, { platform, existsSyncFn });
+    }
+  }
+  return { bin, args: argv.slice(1), env };
+}
+
 async function execTool(argv, cwd, timeoutMs) {
+  const spec = buildDiagnosticExecution(argv);
   try {
-    const result = await execFileAsync(argv[0], argv.slice(1), {
+    const result = await execFileAsync(spec.bin, spec.args, {
       cwd,
       timeout: timeoutMs,
       maxBuffer: 16 * 1024 * 1024,
-      env: childEnvironment(),
+      env: spec.env,
+      windowsHide: true,
     });
     return { exitCode: 0, timedOut: false, maxBufferExceeded: false, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
   } catch (error) {

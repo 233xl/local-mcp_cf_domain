@@ -73,6 +73,7 @@ export function ensureMacSystemLocaleEnv(env = process.env) {
       encoding: "utf8",
       timeout: 800,
       stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
     });
     const parsed = parseMacAppleLanguagesOutput(out);
     if (parsed) {

@@ -287,7 +287,7 @@ export function createAntigravityAdapter({
     }
     await guardMacAppQuarantine({ engine: "antigravity", bin: lsExe, checkQuarantine, allowCuaFallback: false });
     const env = buildAgentApiEnv(hub);
-    const runner = execAgentApiOverride || ((file, execArgs, opts) => execFileAsync(file, execArgs, opts));
+    const runner = execAgentApiOverride || ((file, execArgs, opts) => execFileAsync(file, execArgs, { windowsHide: true, ...(opts || {}) }));
     const { stdout, stderr } = await runner(lsExe, ["agentapi", ...args], {
       env,
       timeout: timeoutMs,

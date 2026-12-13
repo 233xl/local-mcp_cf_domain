@@ -6,7 +6,7 @@ import { entry, home } from "./runtime.js";
 
 export function service(command, t) {
   if (process.platform !== "linux") throw Error(t("Linux systemd required", "需要 Linux systemd", "Linux systemd が必要です"));
-  const ctl = (...args) => execFileSync("systemctl", ["--user", ...args], { stdio: "inherit" });
+  const ctl = (...args) => execFileSync("systemctl", ["--user", ...args], { stdio: "inherit", windowsHide: true });
   ctl("show", "--property=Version");
   const unit = "localmcp-cli.service";
   const dir = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "systemd", "user");

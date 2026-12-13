@@ -124,6 +124,7 @@ export function discoverDshLoopbackUrls() {
         encoding: "utf8",
         timeout: 2000,
         stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
       });
       for (const line of String(lsofOut || "").split(/\r?\n/)) {
         if (!/deepseek|dsh/i.test(line)) continue;
