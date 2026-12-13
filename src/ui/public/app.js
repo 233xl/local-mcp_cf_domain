@@ -8,6 +8,15 @@ import {
   UPLOAD_CONCURRENCY,
 } from "/assets/composer-attachments.js";
 import {
+  createMobileHistoryController,
+  evaluateSwipeDirectionLock,
+  IOS_EDGE_GUARD_PX,
+  isPointInIosEdgeHotZone,
+  isSwipeBlockedTarget,
+  resolveSwipeTransitionMode,
+  shouldCommitSwipe,
+} from "/assets/mobile-nav-helpers.js";
+import {
   formatQuotaResetLocalized,
   getUiCopy,
   isPlaceholderModelName,
@@ -562,15 +571,24 @@ const state = {
   mobileTopMenuOpen: false,
   rttPopoverOpen: false,
   rttPopoverOrigin: "",
-  sseState: "idle",
+  transportState: "idle",
+  transportMode: "ws",
+  transportClientId: "",
   netStats: {
     lastRttMs: null,
     avgRttMs: null,
+    probeMedianMs: null,
     probing: false,
-    probeMinMs: null,
     consecutiveFailures: 0,
+    disconnectedSince: 0,
+    showOfflineAlert: false,
     online: typeof navigator !== "undefined" ? navigator.onLine !== false : true,
     lastMeasuredAt: 0,
+    transportMode: "ws",
+    wsOpenCount: 0,
+    sseOpenCount: 0,
+    reconnectCount: 0,
+    subscribeCount: 0,
   },
   loadingDetailFor: "",
   showDetailSkeleton: "",
@@ -605,6 +623,7 @@ const state = {
   hiddenSessionIds: loadHiddenSessionSet(),
   selectedId: "",
   pendingRoute: null,
+  enteredDetailFromList: false,
   mobileDetailOpen: false,
   tabletDrawerOpen: false,
   pcSidebarCollapsed: false,
@@ -705,6 +724,7 @@ const state = {
   envSecretVisible: false,
   envSecretSaving: false,
   envSecretDetected: null,
+  lightboxImage: null,
   updateStatus: null,
   modelsLoading: false,
   uiUpdatePending: false,
@@ -720,13 +740,23 @@ const prefetchCooldown = new Map();
 const readingAnchorMemMap = loadReadingAnchorsMap(getSafeSessionStorage());
 const workspaceContextMemMap = loadWorkspaceContextsMap(getSafeLocalStorage());
 
-let sseSource = null;
-let sseSubscribedSessionId = "";
-let sseHadConnectedOnce = false;
-let sseReconnectAttempts = 0;
-let sseReconnectTimer = null;
-let sseWatchdogTimer = null;
-let sseLastMessageAt = 0;
+let liveWs = null;
+let liveSse = null;
+let liveMode = "ws";
+let wsSupported = typeof WebSocket === "function";
+let wsEverOpened = false;
+let wsConsecutiveOpenFailures = 0;
+let liveHadConnectedOnce = false;
+let liveReconnectAttempts = 0;
+let liveReconnectTimer = null;
+let liveWatchdogTimer = null;
+let livePingTimer = null;
+let graceAlertTimer = null;
+let liveLastMessageAt = 0;
+let liveSubscribed = { sessionId: "", terminalId: "", workspaceCwd: "" };
+const pendingWsPings = new Map();
+let wsPingSeq = 0;
+let sseClientId = "";
 let lastFocusSyncAt = 0;
 let postSendFallbackTimer = null;
 let pendingSelectionDeltaDetail = null;
@@ -1622,73 +1652,156 @@ function nowPerfMs() {
   return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
 }
 
+const NET_ALERT_GRACE_MS = 4500;
+const WS_HEARTBEAT_VISIBLE_MS = 25_000;
+const WS_HEARTBEAT_HIDDEN_MS = 60_000;
+const RECONNECT_BACKOFF_STEPS_MS = [300, 900, 2000, 3500, 5000];
+
+function isLiveTransportOpen() {
+  if (liveMode === "ws") {
+    return Boolean(liveWs && liveWs.readyState === WebSocket.OPEN);
+  }
+  if (liveMode === "sse") {
+    return Boolean(liveSse && liveSse.readyState === 1);
+  }
+  return false;
+}
+
+function shouldShowNetworkAlert() {
+  const ns = state.netStats;
+  if (ns.online === false) return true;
+  return Boolean(ns.showOfflineAlert);
+}
+
+function syncNetMetricsSnapshot() {
+  try {
+    const ns = state.netStats;
+    window.__lmcpNetMetrics = {
+      mode: liveMode,
+      state: state.transportState,
+      clientId: state.transportClientId,
+      wsOpenCount: Number(ns.wsOpenCount || 0),
+      sseOpenCount: Number(ns.sseOpenCount || 0),
+      reconnectCount: Number(ns.reconnectCount || 0),
+      subscribeCount: Number(ns.subscribeCount || 0),
+      lastRttMs: ns.lastRttMs,
+      avgRttMs: ns.avgRttMs,
+      alertVisible: shouldShowNetworkAlert(),
+      subscribed: { ...liveSubscribed },
+    };
+  } catch {}
+}
+
+function clearNetworkGraceAlert({ patch = false } = {}) {
+  if (graceAlertTimer) {
+    clearTimeout(graceAlertTimer);
+    graceAlertTimer = null;
+  }
+  const ns = state.netStats;
+  const changed = Boolean(ns.showOfflineAlert || ns.disconnectedSince || ns.consecutiveFailures);
+  ns.disconnectedSince = 0;
+  ns.showOfflineAlert = false;
+  ns.consecutiveFailures = 0;
+  if (patch && changed) {
+    patchNetworkStatusPill();
+  } else {
+    syncNetMetricsSnapshot();
+  }
+}
+
+function armNetworkGraceAlertTimer() {
+  const ns = state.netStats;
+  if (!ns.disconnectedSince) {
+    ns.disconnectedSince = Date.now();
+  }
+  if (ns.online === false) {
+    ns.showOfflineAlert = true;
+    patchNetworkStatusPill();
+    return;
+  }
+  if (ns.showOfflineAlert || graceAlertTimer) return;
+  const elapsed = Date.now() - ns.disconnectedSince;
+  const waitMs = Math.max(0, NET_ALERT_GRACE_MS - elapsed);
+  graceAlertTimer = setTimeout(() => {
+    graceAlertTimer = null;
+    if (!state.authenticated || document.hidden) return;
+    const stillDown =
+      state.netStats.online === false ||
+      !isLiveTransportOpen() ||
+      state.netStats.consecutiveFailures > 0;
+    if (stillDown && state.netStats.disconnectedSince > 0) {
+      state.netStats.showOfflineAlert = true;
+      patchNetworkStatusPill();
+    }
+  }, waitMs);
+}
+
 function recordNetworkRtt(rttMs) {
   const clean = Math.max(1, Math.round(Number(rttMs) || 0));
   const ns = state.netStats;
   ns.lastRttMs = clean;
   ns.avgRttMs = ns.avgRttMs === null ? clean : Math.round(ns.avgRttMs * 0.65 + clean * 0.35);
-  ns.consecutiveFailures = 0;
   ns.online = true;
   ns.lastMeasuredAt = Date.now();
+  clearNetworkGraceAlert({ patch: false });
   patchNetworkStatusPill();
 }
 
 function recordNetworkFailure() {
   const ns = state.netStats;
   ns.consecutiveFailures = Number(ns.consecutiveFailures || 0) + 1;
+  if (!isLiveTransportOpen()) {
+    armNetworkGraceAlertTimer();
+  }
   patchNetworkStatusPill();
 }
 
-function resolveNetworkPillView() {
+function resolveNetworkTelemetryView() {
   const wb = wbCopy();
   const ns = state.netStats;
+  const isSse = liveMode === "sse" || ns.transportMode === "sse";
+  const protoShort = isSse ? wb.netProtoShortSse || "SSE" : wb.netProtoShortWs || "WS";
+  const protoLabel = isSse ? wb.netProtoSse || "SSE Stream" : wb.netProtoWs || "WebSocket";
+  const alertActive = shouldShowNetworkAlert();
+
+  let tone = "muted";
+  let badgeText = `[ ${protoShort} ]`;
+  let statusText = wb.rttPending || "--ms";
+
   if (ns.probing) {
-    return {
-      tone: "gold",
-      label: wb.rttProbing || "Probing…",
-      title: wb.rttTitle || "Link latency",
-    };
+    tone = "gold";
+    statusText = wb.rttProbing || "Probing…";
+    badgeText = `[ ${protoShort} · ${statusText} ]`;
+  } else if (ns.online === false) {
+    tone = "err";
+    statusText = wb.rttOffline || "Offline";
+    badgeText = `[ ${statusText} ]`;
+  } else if (alertActive) {
+    tone = "err";
+    statusText = wb.rttReconnecting || "Reconnecting…";
+    badgeText = `[ ${statusText} ]`;
+  } else if (ns.lastRttMs !== null) {
+    const ms = ns.lastRttMs;
+    tone = ms >= 180 ? "gold" : "ok";
+    statusText = (wb.rttGood || "{ms}ms").replace("{ms}", String(ms));
+    badgeText = `[ ${protoShort} · ${statusText} ]`;
+  } else if (state.transportState === "open") {
+    tone = "ok";
+    statusText = protoLabel;
+    badgeText = `[ ${protoShort} ]`;
   }
-  if (ns.online === false) {
-    return {
-      tone: "err",
-      label: wb.rttOffline || "Offline",
-      title: wb.rttTitle || "Link latency",
-    };
-  }
-  if (ns.consecutiveFailures > 0 || state.sseState === "reconnecting") {
-    return {
-      tone: "err",
-      label: wb.rttReconnecting || "Reconnecting…",
-      title: wb.rttTitle || "Link latency",
-    };
-  }
-  if (ns.lastRttMs === null) {
-    return {
-      tone: "muted",
-      label: wb.rttPending || "--ms",
-      title: wb.rttTitle || "Link latency",
-    };
-  }
-  const ms = ns.lastRttMs;
-  if (ms >= 350) {
-    return {
-      tone: "warn",
-      label: (wb.rttSlow || "{ms}ms · Slow").replace("{ms}", String(ms)),
-      title: wb.rttTitle || "Link latency",
-    };
-  }
-  if (ms >= 120) {
-    return {
-      tone: "gold",
-      label: (wb.rttGood || "{ms}ms").replace("{ms}", String(ms)),
-      title: wb.rttTitle || "Link latency",
-    };
-  }
+
   return {
-    tone: "ok",
-    label: (wb.rttGood || "{ms}ms").replace("{ms}", String(ms)),
-    title: wb.rttTitle || "Link latency",
+    tone,
+    protoShort,
+    protoLabel,
+    badgeText,
+    statusText,
+    alertActive,
+    alertLabel: ns.online === false ? wb.rttOffline || "Offline" : wb.rttReconnecting || "Reconnecting…",
+    title: wb.rttTitle || "Click to inspect link status & probe",
+    lastText: ns.lastRttMs !== null ? `${ns.lastRttMs}ms` : wb.rttPending || "--ms",
+    avgText: ns.avgRttMs !== null ? `${ns.avgRttMs}ms` : wb.rttPending || "--ms",
   };
 }
 
@@ -1696,28 +1809,20 @@ function renderLinkRttPopoverMarkup(originKey = "") {
   if (!state.rttPopoverOpen || (originKey && state.rttPopoverOrigin !== originKey)) return "";
   const wb = wbCopy();
   const ns = state.netStats;
-  const view = resolveNetworkPillView();
-  const lastText = ns.lastRttMs !== null ? `${ns.lastRttMs}ms` : wb.rttPending || "--ms";
-  const avgText = ns.avgRttMs !== null ? `${ns.avgRttMs}ms` : wb.rttPending || "--ms";
-  const modeText =
-    state.connectionMode === "local"
-      ? "LOCAL"
-      : window.location.protocol === "https:"
-      ? "TUNNEL / HTTPS"
-      : "HTTP";
+  const view = resolveNetworkTelemetryView();
   return `
     <div class="combo-popover rtt-popover" id="rtt-popover" data-combo-popover="rtt" data-rtt-origin="${esc(originKey || state.rttPopoverOrigin || "desktop")}">
       <div class="rtt-popover-head">
-        <span class="rtt-popover-title">${esc(wb.rttPopoverTitle || "Link Latency")}</span>
+        <span class="rtt-popover-title">${esc(wb.rttPopoverTitle || "Link Status")}</span>
         <span class="status-pill rtt-pill-badge tone-${esc(view.tone)}">
           <span class="status-dot"></span>
-          <span>${esc(view.label)}</span>
+          <span>${esc(view.statusText)}</span>
         </span>
       </div>
       <div class="rtt-popover-rows">
-        <div class="rtt-popover-row"><span>${esc(wb.rttLastLabel || "Last RTT")}</span><strong data-rtt-field="last">${esc(lastText)}</strong></div>
-        <div class="rtt-popover-row"><span>${esc(wb.rttAvgLabel || "Avg RTT")}</span><strong data-rtt-field="avg">${esc(avgText)}</strong></div>
-        <div class="rtt-popover-row"><span>${esc(wb.rttModeLabel || "Mode")}</span><strong data-rtt-field="mode">${esc(modeText)}</strong></div>
+        <div class="rtt-popover-row"><span>${esc(wb.rttModeLabel || "Protocol")}</span><strong data-rtt-field="mode">${esc(view.protoLabel)}</strong></div>
+        <div class="rtt-popover-row"><span>${esc(wb.rttLastLabel || "Ping RTT")}</span><strong data-rtt-field="last">${esc(view.lastText)}</strong></div>
+        <div class="rtt-popover-row"><span>${esc(wb.rttAvgLabel || "Avg RTT")}</span><strong data-rtt-field="avg">${esc(view.avgText)}</strong></div>
       </div>
       <div class="rtt-popover-foot">
         <button type="button" class="btn btn-gold btn-compact" data-action="probe-link-rtt" ${ns.probing ? "disabled" : ""}>
@@ -1729,49 +1834,123 @@ function renderLinkRttPopoverMarkup(originKey = "") {
   `;
 }
 
-function renderLinkRttPillMarkup(variantClass = "", originKey = "desktop") {
-  const view = resolveNetworkPillView();
+function renderDesktopNetBadgeMarkup() {
+  const view = resolveNetworkTelemetryView();
   return `
-    <div class="rtt-wrap ${esc(variantClass)}" data-rtt-origin="${esc(originKey)}">
+    <div class="rtt-wrap desktop-only-rtt" data-rtt-origin="desktop">
       <button
         type="button"
-        class="link-rtt-pill tone-${esc(view.tone)}${state.netStats.probing ? " is-probing" : ""}"
+        class="link-rtt-pill is-desktop-bracket tone-${esc(view.tone)}${state.netStats.probing ? " is-probing" : ""}"
         data-action="toggle-rtt-popover"
         title="${esc(view.title)}"
-        aria-label="${esc(view.title)}: ${esc(view.label)}"
+        aria-label="${esc(view.title)}: ${esc(view.badgeText)}"
       >
         <span class="status-dot"></span>
-        <span class="link-rtt-text">${esc(view.label)}</span>
+        <span class="link-rtt-text">${esc(view.badgeText)}</span>
       </button>
-      ${renderLinkRttPopoverMarkup(originKey)}
+      ${renderLinkRttPopoverMarkup("desktop")}
     </div>
   `;
 }
 
-function patchNetworkStatusPill() {
+function renderNetAlertPillMarkup(id, variantClass = "") {
+  const view = resolveNetworkTelemetryView();
+  const visible = view.alertActive;
+  return `
+    <span
+      id="${esc(id)}"
+      class="net-alert-pill ${esc(variantClass)} tone-err${visible ? " is-visible" : ""}"
+      role="status"
+      aria-live="polite"
+      ${visible ? "" : "hidden"}
+    ><span class="status-dot"></span><span class="net-alert-text">${visible ? esc(view.alertLabel) : ""}</span></span>
+  `;
+}
+
+function renderMobileMoreNetCardMarkup() {
   const wb = wbCopy();
   const ns = state.netStats;
-  const view = resolveNetworkPillView();
-  for (const btn of document.querySelectorAll(".link-rtt-pill")) {
-    btn.className = `link-rtt-pill tone-${view.tone}${ns.probing ? " is-probing" : ""}`;
+  const view = resolveNetworkTelemetryView();
+  return `
+    <div class="topbar-more-net-card" data-net-card="mobile-menu">
+      <div class="topbar-more-net-head">
+        <span class="topbar-more-net-proto">
+          <span class="status-dot tone-${esc(view.tone)}"></span>
+          <span data-net-field="proto">${esc(view.protoLabel)}</span>
+        </span>
+        <button type="button" class="btn btn-gold btn-compact topbar-more-probe-btn" data-action="probe-link-rtt" ${ns.probing ? "disabled" : ""}>
+          ${ICONS.activity}
+          <span>${esc(ns.probing ? wb.rttProbing || "Probing…" : wb.rttTestBtn || "Probe Now")}</span>
+        </button>
+      </div>
+      <div class="topbar-more-net-metrics">
+        <span>${esc(wb.rttLastLabel || "Ping RTT")}: <strong data-net-field="last">${esc(view.lastText)}</strong></span>
+        <span>${esc(wb.rttAvgLabel || "Avg RTT")}: <strong data-net-field="avg">${esc(view.avgText)}</strong></span>
+      </div>
+    </div>
+    <div class="topbar-more-divider"></div>
+  `;
+}
+
+function patchNetworkStatusPill() {
+  syncNetMetricsSnapshot();
+  const wb = wbCopy();
+  const ns = state.netStats;
+  const view = resolveNetworkTelemetryView();
+
+  for (const btn of document.querySelectorAll(".desktop-only-rtt .link-rtt-pill")) {
+    btn.className = `link-rtt-pill is-desktop-bracket tone-${view.tone}${ns.probing ? " is-probing" : ""}`;
     btn.title = view.title;
-    btn.setAttribute("aria-label", `${view.title}: ${view.label}`);
+    btn.setAttribute("aria-label", `${view.title}: ${view.badgeText}`);
     const txt = btn.querySelector(".link-rtt-text");
-    if (txt && txt.textContent !== view.label) txt.textContent = view.label;
+    if (txt && txt.textContent !== view.badgeText) txt.textContent = view.badgeText;
   }
+
+  for (const alertId of ["topbar-net-alert", "detail-net-alert"]) {
+    const el = document.getElementById(alertId);
+    if (!el) continue;
+    el.classList.toggle("is-visible", view.alertActive);
+    if (view.alertActive) el.removeAttribute("hidden");
+    else el.setAttribute("hidden", "");
+    const txt = el.querySelector(".net-alert-text");
+    const nextAlertText = view.alertActive ? view.alertLabel : "";
+    if (txt && txt.textContent !== nextAlertText) txt.textContent = nextAlertText;
+  }
+
   const pop = document.getElementById("rtt-popover");
   if (state.rttPopoverOpen && pop) {
     const badge = pop.querySelector(".rtt-pill-badge");
     if (badge) {
       badge.className = `status-pill rtt-pill-badge tone-${view.tone}`;
       const badgeText = badge.querySelector("span:last-child");
-      if (badgeText && badgeText.textContent !== view.label) badgeText.textContent = view.label;
+      if (badgeText && badgeText.textContent !== view.statusText) badgeText.textContent = view.statusText;
     }
+    const modeEl = pop.querySelector('[data-rtt-field="mode"]');
+    if (modeEl) modeEl.textContent = view.protoLabel;
     const lastEl = pop.querySelector('[data-rtt-field="last"]');
-    if (lastEl) lastEl.textContent = ns.lastRttMs !== null ? `${ns.lastRttMs}ms` : wb.rttPending || "--ms";
+    if (lastEl) lastEl.textContent = view.lastText;
     const avgEl = pop.querySelector('[data-rtt-field="avg"]');
-    if (avgEl) avgEl.textContent = ns.avgRttMs !== null ? `${ns.avgRttMs}ms` : wb.rttPending || "--ms";
+    if (avgEl) avgEl.textContent = view.avgText;
     const probeBtn = pop.querySelector('[data-action="probe-link-rtt"]');
+    if (probeBtn) {
+      probeBtn.disabled = Boolean(ns.probing);
+      const labelSpan = probeBtn.querySelector("span");
+      const nextBtnText = ns.probing ? wb.rttProbing || "Probing…" : wb.rttTestBtn || "Probe Now";
+      if (labelSpan && labelSpan.textContent !== nextBtnText) labelSpan.textContent = nextBtnText;
+    }
+  }
+
+  const menuCard = document.querySelector(".topbar-more-net-card");
+  if (menuCard) {
+    const dot = menuCard.querySelector(".status-dot");
+    if (dot) dot.className = `status-dot tone-${view.tone}`;
+    const protoEl = menuCard.querySelector('[data-net-field="proto"]');
+    if (protoEl) protoEl.textContent = view.protoLabel;
+    const lastEl = menuCard.querySelector('[data-net-field="last"]');
+    if (lastEl) lastEl.textContent = view.lastText;
+    const avgEl = menuCard.querySelector('[data-net-field="avg"]');
+    if (avgEl) avgEl.textContent = view.avgText;
+    const probeBtn = menuCard.querySelector('[data-action="probe-link-rtt"]');
     if (probeBtn) {
       probeBtn.disabled = Boolean(ns.probing);
       const labelSpan = probeBtn.querySelector("span");
@@ -1781,20 +1960,66 @@ function patchNetworkStatusPill() {
   }
 }
 
+async function measureWsPing(timeoutMs = 3500) {
+  const ws = liveWs;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return null;
+  const pingId = ++wsPingSeq;
+  const t0 = nowPerfMs();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingWsPings.delete(pingId);
+      if (liveWs === ws && !document.hidden && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.close(4000, "ping_timeout");
+        } catch {}
+      }
+      resolve(null);
+    }, timeoutMs);
+    pendingWsPings.set(pingId, { t0, timer, resolve });
+    try {
+      ws.send(JSON.stringify({ type: "ping", ts: pingId }));
+    } catch {
+      clearTimeout(timer);
+      pendingWsPings.delete(pingId);
+      resolve(null);
+    }
+  });
+}
+
+async function measureHttpPing() {
+  const t0 = nowPerfMs();
+  try {
+    const res = await apiFetch(`/api/ui/ping?t=${Date.now()}`, { trackRtt: true });
+    if (res.ok) {
+      const rtt = Math.max(1, Math.round(nowPerfMs() - t0));
+      recordNetworkRtt(rtt);
+      return rtt;
+    }
+  } catch {}
+  return null;
+}
+
 async function runActiveLinkProbe() {
   if (state.netStats.probing) return;
   state.netStats.probing = true;
   patchNetworkStatusPill();
   try {
-    let minMs = Infinity;
-    for (let i = 0; i < 2; i += 1) {
-      const res = await apiFetch(`/api/ui/ping?t=${Date.now()}_${i}`, { trackRtt: true });
-      if (res.ok && state.netStats.lastRttMs !== null) {
-        minMs = Math.min(minMs, state.netStats.lastRttMs);
-      }
+    if (!isLiveTransportOpen() && state.authenticated) {
+      startLiveTransport();
     }
-    if (Number.isFinite(minMs)) {
-      state.netStats.probeMinMs = minMs;
+    const samples = [];
+    for (let i = 0; i < 3; i += 1) {
+      const rtt =
+        liveMode === "ws" && liveWs && liveWs.readyState === WebSocket.OPEN
+          ? await measureWsPing(3500)
+          : await measureHttpPing();
+      if (rtt !== null) samples.push(rtt);
+    }
+    if (samples.length > 0) {
+      samples.sort((a, b) => a - b);
+      const medianMs = samples[Math.floor(samples.length / 2)];
+      state.netStats.probeMedianMs = medianMs;
+      recordNetworkRtt(medianMs);
     }
   } catch {} finally {
     state.netStats.probing = false;
@@ -1820,12 +2045,21 @@ async function apiFetch(url, options = {}) {
     }
     throw err;
   }
-  const rttMs = nowPerfMs() - t0;
-  recordNetworkRtt(rttMs);
+  if (options.trackRtt === true) {
+    recordNetworkRtt(nowPerfMs() - t0);
+  } else {
+    state.netStats.online = true;
+    if (state.netStats.consecutiveFailures > 0) {
+      state.netStats.consecutiveFailures = 0;
+      if (isLiveTransportOpen()) {
+        clearNetworkGraceAlert({ patch: true });
+      }
+    }
+  }
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && state.authenticated) {
     state.authenticated = false;
-    stopSse();
+    stopLiveTransport();
     window.location.reload();
   }
   return { status: res.status, ok: res.ok, data };
@@ -1858,12 +2092,15 @@ function buildChatBasePath() {
 
 function canonicalizeChatBaseUrl() {
   const targetBase = buildChatBasePath();
-  if (!state.deviceId || parseRouteFromPathname(window.location.pathname)) return;
-  if (window.location.pathname === targetBase) return;
+  if (parseRouteFromPathname(window.location.pathname)) return;
+  const curState = window.history.state;
+  const needsStateInit = !curState || typeof curState !== "object" || (!curState.lmcpList && !curState.lmcpDetail);
+  const needsPathFix = Boolean(state.deviceId && window.location.pathname !== targetBase);
+  if (!needsStateInit && !needsPathFix) return;
   try {
-    const curState = window.history.state;
-    const nextState = curState && typeof curState === "object" ? curState : { lmcpList: true };
-    window.history.replaceState(nextState, "", targetBase + window.location.search);
+    const nextState = curState && typeof curState === "object" && (curState.lmcpList || curState.lmcpDetail) ? curState : { lmcpList: true };
+    const nextPath = state.deviceId ? targetBase : window.location.pathname;
+    window.history.replaceState(nextState, "", nextPath + window.location.search);
   } catch {}
 }
 
@@ -1909,18 +2146,354 @@ function buildSessionUrl(session) {
 function syncSessionUrl(session, { replace = false } = {}) {
   if (!session) return;
   const targetPath = buildSessionUrl(session);
-  if (window.location.pathname === targetPath) return;
-  try {
-    const curState = window.history.state;
-    const fromList = Boolean(curState?.lmcpList) && !replace;
-    const fn = replace ? window.history.replaceState : window.history.pushState;
-    const nextState = {
-      lmcpDetail: session.id,
-      lmcpFromList: replace ? Boolean(curState?.lmcpFromList) : fromList,
-    };
-    fn.call(window.history, nextState, "", targetPath);
-  } catch {}
+  if (!replace) {
+    if (window.history.state?.lmcpList || (isPhoneViewport() && !state.enteredDetailFromList)) {
+      state.enteredDetailFromList = true;
+    }
+  } else if (window.history.state?.lmcpFromList) {
+    state.enteredDetailFromList = true;
+  }
+  mobileHistory.scheduleSync({
+    routeOp: {
+      type: "navigate",
+      sessionId: session.id,
+      url: targetPath,
+      replace,
+    },
+  });
 }
+
+function isMobileOrTabletLayerViewport() {
+  return isPhoneViewport() || isTabletViewport() || isDrawerRightViewport();
+}
+
+function hasAnyOpenModal() {
+  return Boolean(
+    state.showCreateModal ||
+      state.showProjectModal ||
+      state.showPermsModal ||
+      state.showQuotaModal ||
+      state.showEnvSecretModal ||
+      state.filesDeleteModal ||
+      state.lightboxImage
+  );
+}
+
+function hasAnyOpenMenu() {
+  return Boolean(state.mobileTopMenuOpen || state.rttPopoverOpen || state.ringPopoverOpen || state.openCombo);
+}
+
+function closeAllTransientMenus({ patch = true } = {}) {
+  let changed = false;
+  if (state.openCombo) {
+    changed = true;
+    if (patch) dismissOpenComboInPlace({ skipHistorySync: true });
+    else {
+      state.openCombo = "";
+      state.openComboFromPlus = false;
+      state.comboQuery = "";
+    }
+  }
+  if (state.ringPopoverOpen) {
+    changed = true;
+    state.ringPopoverOpen = false;
+    state.ringPopoverPinned = false;
+    if (patch) patchRingWrapOnly({ skipHistorySync: true });
+  }
+  if (state.mobileTopMenuOpen) {
+    changed = true;
+    state.mobileTopMenuOpen = false;
+    if (patch) {
+      const menuEl = document.querySelector(".topbar-more-popover");
+      if (menuEl) menuEl.remove();
+      const menuBtn = document.querySelector('[data-action="toggle-topbar-menu"]');
+      if (menuBtn) {
+        menuBtn.classList.remove("is-open");
+        menuBtn.setAttribute("aria-expanded", "false");
+      }
+    }
+  }
+  if (state.rttPopoverOpen) {
+    changed = true;
+    state.rttPopoverOpen = false;
+    state.rttPopoverOrigin = "";
+    if (patch) {
+      for (const pop of document.querySelectorAll("#rtt-popover")) pop.remove();
+    }
+  }
+  return changed;
+}
+
+function closeActiveModal({ patch = true } = {}) {
+  if (state.filesDeleteModal?.deleting) return false;
+  if (!hasAnyOpenModal()) return false;
+  state.showCreateModal = false;
+  state.showProjectModal = false;
+  state.showPermsModal = false;
+  state.showQuotaModal = false;
+  state.filesDeleteModal = null;
+  state.lightboxImage = null;
+  closeEnvSecretModalState();
+  if (patch) render({ skipHistorySync: true });
+  return true;
+}
+
+function closeActiveDrawer({ patch = true } = {}) {
+  let changed = false;
+  if (state.tabletDrawerOpen) {
+    state.tabletDrawerOpen = false;
+    changed = true;
+  }
+  if (state.rightPanelOpen && isDrawerRightViewport()) {
+    persistActiveRightWorkspaceState();
+    state.rightPanelOpen = false;
+    localStorage.setItem("lmcp_ui_right_open", "0");
+    changed = true;
+  }
+  if (changed && patch) {
+    patchDrawerClassesOnly({ skipHistorySync: true });
+  }
+  return changed;
+}
+
+function getActiveReturnSession() {
+  const sid = String(state.selectedId || "").trim();
+  if (!sid || state.hiddenSessionIds.has(sid)) return null;
+  if (state.activeDetail && state.activeDetail.id === sid) return state.activeDetail;
+  return state.sessions.find((s) => s.id === sid) || null;
+}
+
+function renderMobileActiveReturnBarMarkup() {
+  const activeSess = getActiveReturnSession();
+  if (!activeSess) return "";
+  const wb = wbCopy();
+  const label = wb.resumeActiveChat || "Resume active chat";
+  const title = activeSess.title || UI_COPY.session.untitled;
+  const stClass = `status-${esc(activeSess.status || "ready")}`;
+  return `
+    <button
+      type="button"
+      id="mobile-active-return-bar"
+      class="mobile-active-return-bar"
+      data-action="resume-active-session"
+      aria-label="${esc(label)}: ${esc(title)}"
+    >
+      <span class="status-pill ${stClass}" aria-hidden="true"><span class="status-dot"></span></span>
+      <span class="mobile-active-return-label">${esc(label)}</span>
+      <span class="mobile-active-return-title">${esc(title)}</span>
+      <span class="mobile-active-return-arrow" aria-hidden="true">${ICONS.chevronRight}</span>
+    </button>
+  `;
+}
+
+function patchMobileActiveReturnSlot() {
+  const slot = document.getElementById("mobile-active-return-slot");
+  if (slot) {
+    slot.innerHTML = renderMobileActiveReturnBarMarkup();
+  }
+}
+
+function patchDrawerClassesOnly({ skipHistorySync = false } = {}) {
+  const shell = document.getElementById("cockpit-shell") || document.querySelector(".cockpit-shell");
+  const bodyEl = document.getElementById("cockpit-body") || document.querySelector(".cockpit-body");
+  if (!shell || !bodyEl) {
+    render({ skipHistorySync });
+    return;
+  }
+  shell.classList.toggle("is-mobile-detail", Boolean(state.mobileDetailOpen));
+  shell.classList.toggle("tablet-drawer-open", Boolean(state.tabletDrawerOpen));
+  bodyEl.classList.toggle("mobile-detail-open", Boolean(state.mobileDetailOpen));
+  bodyEl.classList.toggle("tablet-drawer-open", Boolean(state.tabletDrawerOpen));
+  bodyEl.classList.toggle("right-panel-open", Boolean(state.rightPanelOpen));
+  const backdrop = bodyEl.querySelector(".drawer-backdrop");
+  if (backdrop) {
+    backdrop.style.removeProperty("--drawer-backdrop-alpha");
+  }
+  const rightPane = document.getElementById("right-pane-region");
+  if (rightPane) {
+    if (state.rightPanelOpen && !rightPane.firstElementChild) {
+      patchRightPane();
+    }
+    rightPane.setAttribute("aria-hidden", state.rightPanelOpen ? "false" : "true");
+  }
+  const wsBtn = document.querySelector('.detail-header-actions [data-action="toggle-right-panel"]');
+  if (wsBtn) {
+    wsBtn.classList.toggle("btn-gold", Boolean(state.rightPanelOpen));
+    const wsLabel = state.rightPanelOpen ? wbCopy().toolsClose || "Close" : wbCopy().toolsBtn || "Workspace";
+    wsBtn.title = wsLabel;
+    wsBtn.setAttribute("aria-label", wsLabel);
+  }
+  applyEffectivePaneWidths();
+  if (!skipHistorySync) {
+    mobileHistory.scheduleSync();
+  }
+}
+
+function patchMasterDetailClassesOnly({ skipHistorySync = false } = {}) {
+  const shell = document.getElementById("cockpit-shell") || document.querySelector(".cockpit-shell");
+  const bodyEl = document.getElementById("cockpit-body") || document.querySelector(".cockpit-body");
+  if (!shell || !bodyEl) {
+    render({ skipHistorySync });
+    return;
+  }
+  shell.classList.toggle("is-mobile-detail", Boolean(state.mobileDetailOpen));
+  shell.classList.toggle("tablet-drawer-open", Boolean(state.tabletDrawerOpen));
+  bodyEl.classList.toggle("mobile-detail-open", Boolean(state.mobileDetailOpen));
+  bodyEl.classList.toggle("tablet-drawer-open", Boolean(state.tabletDrawerOpen));
+  bodyEl.classList.toggle("right-panel-open", Boolean(state.rightPanelOpen));
+  patchMobileActiveReturnSlot();
+  if (!state.mobileDetailOpen) {
+    const listEl = document.getElementById("session-list-region");
+    if (listEl && state.sessionListScrollTop > 0) {
+      listEl.scrollTop = state.sessionListScrollTop;
+    }
+  }
+  if (!skipHistorySync) {
+    mobileHistory.scheduleSync();
+  }
+}
+
+function enterBackToListState({ useRender = true } = {}) {
+  state.mobileDetailOpen = false;
+  state.loadingDetailFor = "";
+  state.showDetailSkeleton = "";
+  clearTimeout(detailSkeletonTimer);
+  if (detailAbort) {
+    try { detailAbort.abort(); } catch {}
+  }
+  const fromList = Boolean(state.enteredDetailFromList || window.history.state?.lmcpFromList);
+  state.enteredDetailFromList = false;
+  mobileHistory.scheduleSync({
+    routeOp: {
+      type: "back-to-list",
+      basePath: buildChatBasePath(),
+      fromList,
+    },
+  });
+  if (useRender) {
+    render({ skipHistorySync: true });
+    const listEl = document.getElementById("session-list-region");
+    if (listEl && state.sessionListScrollTop > 0) {
+      listEl.scrollTop = state.sessionListScrollTop;
+    }
+  } else {
+    patchMasterDetailClassesOnly({ skipHistorySync: true });
+  }
+}
+
+function resumeActiveSession({ usePatchMasterDetail = false } = {}) {
+  const activeSess = getActiveReturnSession();
+  if (!activeSess) return false;
+  const listEl = document.getElementById("session-list-region");
+  if (listEl && !state.mobileDetailOpen) {
+    state.sessionListScrollTop = listEl.scrollTop || 0;
+  }
+  state.tabletDrawerOpen = false;
+  closeAllTransientMenus({ patch: false });
+  state.mobileDetailOpen = true;
+  state.enteredDetailFromList = true;
+  if (!state.activeDetail || state.activeDetail.id !== activeSess.id) {
+    const cached = getDetailCache(activeSess.id);
+    state.activeDetail = cached?.session || { ...activeSess, timeline: [] };
+  }
+  const savedAnchor = getSessionReadingAnchor(activeSess.id);
+  state.stickyBottom = savedAnchor ? savedAnchor.stickyBottom !== false : true;
+  syncSessionUrl(state.activeDetail, { replace: false });
+  const detailPane = document.getElementById("detail-pane-region");
+  if (usePatchMasterDetail && detailPane && detailPane.querySelector("#detail-header-region")) {
+    patchMasterDetailClassesOnly({ skipHistorySync: true });
+  } else {
+    patchDetailPaneOnly({ skipHistorySync: true });
+  }
+  syncLiveSubscription();
+  void fetchSessionDetail(activeSess.id, { silent: true }).then((res) => {
+    if (res && !res.unchanged && !res.aborted && state.selectedId === activeSess.id) {
+      patchLiveRegions({ timelineChanged: true });
+    }
+  });
+  if (state.rightPanelOpen) {
+    void syncRightPanelForSession();
+  }
+  return true;
+}
+
+const mobileHistory = createMobileHistoryController({
+  getHref: () => `${window.location.pathname}${window.location.search}`,
+  getDetailHref: () => (state.activeDetail ? buildSessionUrl(state.activeDetail) : ""),
+  getPathname: () => window.location.pathname,
+  getSnapshot: () => ({
+    mobileOrTablet: isMobileOrTabletLayerViewport(),
+    phoneViewport: isPhoneViewport(),
+    tabletViewport: isTabletViewport(),
+    rightDrawerViewport: isDrawerRightViewport(),
+    isPhoneDetail: isPhoneViewport() && Boolean(state.mobileDetailOpen),
+    mobileDetailOpen: Boolean(state.mobileDetailOpen),
+    rightPanelOpen: Boolean(state.rightPanelOpen),
+    tabletDrawerOpen: Boolean(state.tabletDrawerOpen),
+    hasModal: hasAnyOpenModal(),
+    modalLocked: Boolean(state.filesDeleteModal?.deleting),
+    hasMenu: hasAnyOpenMenu(),
+  }),
+  getBaseState: () => {
+    if (state.activeDetail && (!isPhoneViewport() || state.mobileDetailOpen)) {
+      return {
+        lmcpDetail: state.activeDetail.id,
+        lmcpFromList: Boolean(state.enteredDetailFromList),
+      };
+    }
+    return { lmcpList: true };
+  },
+  onCloseMenu: () => closeAllTransientMenus({ patch: true }),
+  onCloseModal: () => closeActiveModal({ patch: true }),
+  onCloseDrawer: () => closeActiveDrawer({ patch: true }),
+  onRestoreDrawer: (layer) => {
+    if (layer === "right-panel" && isDrawerRightViewport()) {
+      state.rightPanelOpen = true;
+      localStorage.setItem("lmcp_ui_right_open", "1");
+      if (isTabletViewport()) state.tabletDrawerOpen = false;
+      patchDrawerClassesOnly({ skipHistorySync: true });
+      void syncRightPanelForSession();
+      return true;
+    }
+    if (layer === "tablet-drawer" && isTabletViewport()) {
+      state.tabletDrawerOpen = true;
+      state.rightPanelOpen = false;
+      patchDrawerClassesOnly({ skipHistorySync: true });
+      return true;
+    }
+    return false;
+  },
+  onRouteBackToList: () => {
+    state.mobileDetailOpen = false;
+    state.enteredDetailFromList = false;
+    render({ skipHistorySync: true });
+    const listEl = document.getElementById("session-list-region");
+    if (listEl && state.sessionListScrollTop > 0) {
+      listEl.scrollTop = state.sessionListScrollTop;
+    }
+  },
+  onRouteToSession: async (evState, { allowSameSelected = false } = {}) => {
+    const parsed = parseRouteFromPathname(window.location.pathname);
+    if (!parsed) return false;
+    const matched = matchSessionForRoute(parsed, state.sessions);
+    if (!matched) return false;
+    if (!allowSameSelected && matched.id === state.selectedId) return false;
+    captureAndPersistActiveTimelineAnchor();
+    persistActiveRightWorkspaceState();
+    const savedAnchor = getSessionReadingAnchor(matched.id);
+    state.selectedId = matched.id;
+    state.stickyBottom = savedAnchor ? savedAnchor.stickyBottom !== false : true;
+    state.mobileDetailOpen = true;
+    state.enteredDetailFromList = Boolean(evState?.lmcpFromList);
+    state.activeDetail = getDetailCache(matched.id)?.session || { ...matched, timeline: [] };
+    syncLiveSubscription();
+    render({ skipHistorySync: true });
+    await fetchSessionDetail(matched.id, { silent: Boolean(state.activeDetail?.timeline?.length) });
+    render({ skipHistorySync: true });
+    if (state.rightPanelOpen) void syncRightPanelForSession();
+    return true;
+  },
+});
 
 function matchSessionForRoute(route, sessions) {
   if (!route || !Array.isArray(sessions) || sessions.length === 0) return null;
@@ -2281,30 +2854,9 @@ function bindMobileViewportEngine() {
     { passive: false }
   );
 
-  // Sync browser Back / Forward with deep-link session routes
-  window.addEventListener("popstate", async (ev) => {
-    const parsed = parseRouteFromPathname(window.location.pathname);
-    if (parsed) {
-      const matched = matchSessionForRoute(parsed, state.sessions);
-      if (matched && matched.id !== state.selectedId) {
-        captureAndPersistActiveTimelineAnchor();
-        persistActiveRightWorkspaceState();
-        const savedAnchor = getSessionReadingAnchor(matched.id);
-        state.selectedId = matched.id;
-        state.stickyBottom = savedAnchor ? savedAnchor.stickyBottom !== false : true;
-        state.mobileDetailOpen = true;
-        state.activeDetail = { ...matched, timeline: [] };
-        render();
-        await fetchSessionDetail(matched.id);
-        render();
-        if (state.rightPanelOpen) void syncRightPanelForSession();
-        return;
-      }
-    }
-    if (isPhoneViewport() && state.mobileDetailOpen && !ev.state?.lmcpDetail) {
-      state.mobileDetailOpen = false;
-      render();
-    }
+  // Sync browser Back / Forward and layered mobile/tablet overlay stack
+  window.addEventListener("popstate", (ev) => {
+    void mobileHistory.handlePopstate(ev);
   });
 
   mqPhone.addEventListener("change", () => {
@@ -2324,11 +2876,348 @@ function bindMobileViewportEngine() {
   });
 }
 
+let swipeGestureBound = false;
+
+function bindMobileSwipeGestureEngine() {
+  if (swipeGestureBound) return;
+  swipeGestureBound = true;
+
+  let activeGesture = null;
+  let settleTimer = null;
+  let settleTransitionClean = null;
+
+  const finalizeSettle = () => {
+    if (settleTimer) {
+      clearTimeout(settleTimer);
+      settleTimer = null;
+    }
+    if (typeof settleTransitionClean === "function") {
+      const fn = settleTransitionClean;
+      settleTransitionClean = null;
+      fn();
+    }
+    const shell = document.getElementById("cockpit-shell");
+    const bodyEl = document.getElementById("cockpit-body");
+    const detailPane = document.getElementById("detail-pane-region");
+    const rightPane = document.getElementById("right-pane-region");
+    const sessionPane = document.querySelector(".session-pane");
+    const backdrop = bodyEl?.querySelector(".drawer-backdrop");
+    shell?.classList.remove("is-swiping-master-detail");
+    bodyEl?.classList.remove("is-swiping-master-detail", "is-swiping-drawer");
+    if (backdrop) backdrop.style.removeProperty("--drawer-backdrop-alpha");
+    for (const el of [detailPane, rightPane, sessionPane]) {
+      if (!el) continue;
+      el.classList.remove("is-gesture-dragging", "is-gesture-settling");
+      el.style.removeProperty("transform");
+    }
+  };
+
+  document.addEventListener(
+    "touchstart",
+    (e) => {
+      if (e.touches.length !== 1) {
+        if (activeGesture) {
+          activeGesture = null;
+          finalizeSettle();
+        }
+        return;
+      }
+      if (!isMobileOrTabletLayerViewport()) return;
+      if (hasAnyOpenModal() || hasAnyOpenMenu()) return;
+      if (state.editingSessionId) return;
+
+      const touch = e.touches[0];
+      const startX = Number(touch.clientX);
+      const startY = Number(touch.clientY);
+      const vw = window.innerWidth || document.documentElement.clientWidth || 390;
+      if (isPointInIosEdgeHotZone(startX, vw, IOS_EDGE_GUARD_PX)) return;
+
+      const shell = document.getElementById("cockpit-shell");
+      if (isSwipeBlockedTarget(e.target, { rootEl: shell })) return;
+
+      if (settleTimer || settleTransitionClean) {
+        finalizeSettle();
+      }
+
+      const now = nowPerfMs();
+      activeGesture = {
+        startX,
+        startY,
+        startTime: now,
+        lock: "pending",
+        mode: "",
+        lockDx: 0,
+        paneWidth: vw,
+        samples: [{ x: startX, t: now }],
+      };
+    },
+    { passive: true }
+  );
+
+  document.addEventListener(
+    "touchmove",
+    (e) => {
+      if (!activeGesture) return;
+      if (e.touches.length !== 1) {
+        activeGesture = null;
+        finalizeSettle();
+        return;
+      }
+      const touch = e.touches[0];
+      const curX = Number(touch.clientX);
+      const curY = Number(touch.clientY);
+      const dx = curX - activeGesture.startX;
+      const dy = curY - activeGesture.startY;
+      const now = nowPerfMs();
+
+      if (activeGesture.lock === "pending") {
+        const dir = evaluateSwipeDirectionLock(dx, dy);
+        if (dir === "pending") return;
+        if (dir === "rejected") {
+          activeGesture = null;
+          return;
+        }
+        const mode = resolveSwipeTransitionMode({
+          direction: dir,
+          isPhone: isPhoneViewport(),
+          isTablet: isTabletViewport(),
+          isNarrowDrawer: mqNarrow.matches,
+          mobileDetailOpen: Boolean(state.mobileDetailOpen),
+          rightPanelOpen: Boolean(state.rightPanelOpen),
+          tabletDrawerOpen: Boolean(state.tabletDrawerOpen),
+          hasActiveSession: Boolean(getActiveReturnSession()),
+        });
+        if (!mode) {
+          activeGesture = null;
+          return;
+        }
+
+        const shell = document.getElementById("cockpit-shell");
+        const bodyEl = document.getElementById("cockpit-body");
+        const detailPane = document.getElementById("detail-pane-region");
+        const rightPane = document.getElementById("right-pane-region");
+        const sessionPane = document.querySelector(".session-pane");
+        const vw = window.innerWidth || document.documentElement.clientWidth || 390;
+
+        if (mode === "open-right" || mode === "close-right") {
+          if (!rightPane) {
+            activeGesture = null;
+            return;
+          }
+          if (mode === "open-right" && !rightPane.firstElementChild) {
+            patchRightPane();
+          }
+          const rw = rightPane.getBoundingClientRect().width;
+          activeGesture.paneWidth = rw > 20 ? rw : vw;
+          rightPane.classList.add("is-gesture-dragging");
+          if (!isPhoneViewport()) bodyEl?.classList.add("is-swiping-drawer");
+        } else if (mode === "open-left" || mode === "close-left") {
+          if (!sessionPane) {
+            activeGesture = null;
+            return;
+          }
+          const lw = sessionPane.getBoundingClientRect().width;
+          activeGesture.paneWidth = lw > 20 ? lw : Math.min(360, Math.round(vw * 0.84));
+          sessionPane.classList.add("is-gesture-dragging");
+          bodyEl?.classList.add("is-swiping-drawer");
+        } else {
+          if (!shell || !bodyEl || !detailPane) {
+            activeGesture = null;
+            return;
+          }
+          if (mode === "open-detail" && !detailPane.querySelector("#detail-header-region")) {
+            const activeSess = getActiveReturnSession();
+            if (activeSess && (!state.activeDetail || state.activeDetail.id !== activeSess.id)) {
+              state.activeDetail = getDetailCache(activeSess.id)?.session || { ...activeSess, timeline: [] };
+            }
+            patchDetailPaneOnly({ skipHistorySync: true });
+          }
+          patchMobileActiveReturnSlot();
+          hideTitleTooltip();
+          activeGesture.paneWidth = vw;
+          shell.classList.add("is-swiping-master-detail");
+          bodyEl.classList.add("is-swiping-master-detail");
+          detailPane.classList.add("is-gesture-dragging");
+        }
+
+        activeGesture.lock = "horizontal";
+        activeGesture.mode = mode;
+        activeGesture.lockDx = dx;
+      }
+
+      if (activeGesture.lock !== "horizontal") return;
+      if (e.cancelable) e.preventDefault();
+
+      activeGesture.samples.push({ x: curX, t: now });
+      while (activeGesture.samples.length > 2 && now - activeGesture.samples[0].t > 120) {
+        activeGesture.samples.shift();
+      }
+
+      const netDx = dx - activeGesture.lockDx;
+      const w = activeGesture.paneWidth;
+      const bodyEl = document.getElementById("cockpit-body");
+      const detailPane = document.getElementById("detail-pane-region");
+      const rightPane = document.getElementById("right-pane-region");
+      const sessionPane = document.querySelector(".session-pane");
+      const backdrop = bodyEl?.querySelector(".drawer-backdrop");
+
+      if (activeGesture.mode === "close-right" && rightPane) {
+        const tx = Math.max(0, Math.min(w, netDx));
+        rightPane.style.transform = `translate3d(${Math.round(tx)}px, 0, 0)`;
+        if (backdrop && !isPhoneViewport()) {
+          backdrop.style.setProperty("--drawer-backdrop-alpha", String(Math.max(0, 1 - tx / Math.max(1, w))));
+        }
+      } else if (activeGesture.mode === "open-right" && rightPane) {
+        const dist = Math.max(0, Math.min(w, -netDx));
+        const tx = Math.max(0, w - dist);
+        rightPane.style.transform = `translate3d(${Math.round(tx)}px, 0, 0)`;
+        if (backdrop && !isPhoneViewport()) {
+          backdrop.style.setProperty("--drawer-backdrop-alpha", String(Math.min(1, dist / Math.max(1, w))));
+        }
+      } else if (activeGesture.mode === "close-left" && sessionPane) {
+        const dist = Math.max(0, Math.min(w, -netDx));
+        sessionPane.style.transform = `translate3d(${Math.round(-dist)}px, 0, 0)`;
+        if (backdrop) {
+          backdrop.style.setProperty("--drawer-backdrop-alpha", String(Math.max(0, 1 - dist / Math.max(1, w))));
+        }
+      } else if (activeGesture.mode === "open-left" && sessionPane) {
+        const dist = Math.max(0, Math.min(w, netDx));
+        const tx = Math.min(0, -w + dist);
+        sessionPane.style.transform = `translate3d(${Math.round(tx)}px, 0, 0)`;
+        if (backdrop) {
+          backdrop.style.setProperty("--drawer-backdrop-alpha", String(Math.min(1, dist / Math.max(1, w))));
+        }
+      } else if (activeGesture.mode === "close-detail" && detailPane) {
+        const tx = Math.max(0, Math.min(w, netDx));
+        detailPane.style.transform = `translate3d(${Math.round(tx)}px, 0, 0)`;
+      } else if (activeGesture.mode === "open-detail" && detailPane) {
+        const dist = Math.max(0, Math.min(w, -netDx));
+        const tx = Math.max(0, w - dist);
+        detailPane.style.transform = `translate3d(${Math.round(tx)}px, 0, 0)`;
+      }
+    },
+    { passive: false }
+  );
+
+  const onTouchFinish = (e) => {
+    if (!activeGesture) return;
+    const g = activeGesture;
+    activeGesture = null;
+    if (g.lock !== "horizontal") return;
+
+    const endTouch = e.changedTouches?.[0];
+    const lastSample = g.samples[g.samples.length - 1] || { x: g.startX, t: g.startTime };
+    const endX = endTouch ? Number(endTouch.clientX) : lastSample.x;
+    const refSample = g.samples[0] || { x: g.startX, t: g.startTime };
+    const netDx = endX - g.startX - g.lockDx;
+    const expectsPositive = g.mode === "close-right" || g.mode === "close-detail" || g.mode === "open-left";
+    const distancePx = expectsPositive ? Math.max(0, netDx) : Math.max(0, -netDx);
+    const dt = Math.max(1, nowPerfMs() - refSample.t);
+    const signedDelta = expectsPositive ? endX - refSample.x : refSample.x - endX;
+    const velocityPxPerMs = Math.max(0, signedDelta / dt);
+    const commit =
+      e.type !== "touchcancel" &&
+      shouldCommitSwipe({
+        distancePx,
+        containerWidth: g.paneWidth,
+        velocityPxPerMs,
+      });
+
+    const rightPane = document.getElementById("right-pane-region");
+    const sessionPane = document.querySelector(".session-pane");
+    const detailPane = document.getElementById("detail-pane-region");
+
+    if (g.mode === "close-right" || g.mode === "open-right") {
+      if (rightPane) {
+        rightPane.classList.remove("is-gesture-dragging");
+        void rightPane.offsetWidth;
+        rightPane.style.removeProperty("transform");
+      }
+      if (commit) {
+        const opening = g.mode === "open-right";
+        if (!opening) persistActiveRightWorkspaceState();
+        state.rightPanelOpen = opening;
+        localStorage.setItem("lmcp_ui_right_open", opening ? "1" : "0");
+        if (opening && isTabletViewport()) state.tabletDrawerOpen = false;
+        patchDrawerClassesOnly();
+        if (opening) void syncRightPanelForSession();
+      } else {
+        const bodyEl = document.getElementById("cockpit-body");
+        const backdrop = bodyEl?.querySelector(".drawer-backdrop");
+        if (backdrop) {
+          backdrop.style.setProperty("--drawer-backdrop-alpha", state.rightPanelOpen ? "1" : "0");
+        }
+      }
+      settleTimer = setTimeout(finalizeSettle, 180);
+      return;
+    }
+
+    if (g.mode === "close-left" || g.mode === "open-left") {
+      if (sessionPane) {
+        sessionPane.classList.remove("is-gesture-dragging");
+        void sessionPane.offsetWidth;
+        sessionPane.style.removeProperty("transform");
+      }
+      if (commit) {
+        const opening = g.mode === "open-left";
+        state.tabletDrawerOpen = opening;
+        if (opening && isTabletViewport()) {
+          state.rightPanelOpen = false;
+          localStorage.setItem("lmcp_ui_right_open", "0");
+        }
+        patchDrawerClassesOnly();
+      } else {
+        const bodyEl = document.getElementById("cockpit-body");
+        const backdrop = bodyEl?.querySelector(".drawer-backdrop");
+        if (backdrop) {
+          backdrop.style.setProperty("--drawer-backdrop-alpha", state.tabletDrawerOpen ? "1" : "0");
+        }
+      }
+      settleTimer = setTimeout(finalizeSettle, 180);
+      return;
+    }
+
+    if ((g.mode === "close-detail" || g.mode === "open-detail") && detailPane) {
+      detailPane.classList.remove("is-gesture-dragging");
+      detailPane.classList.add("is-gesture-settling");
+      void detailPane.offsetWidth;
+
+      const targetTx =
+        (g.mode === "close-detail" && commit) || (g.mode === "open-detail" && !commit)
+          ? "translate3d(100%, 0, 0)"
+          : "translate3d(0, 0, 0)";
+      detailPane.style.transform = targetTx;
+
+      if (commit) {
+        if (g.mode === "close-detail") {
+          enterBackToListState({ useRender: false });
+        } else {
+          resumeActiveSession({ usePatchMasterDetail: true });
+        }
+      }
+
+      const onEnd = (ev) => {
+        if (ev.target !== detailPane || ev.propertyName !== "transform") return;
+        finalizeSettle();
+      };
+      settleTransitionClean = () => {
+        detailPane.removeEventListener("transitionend", onEnd);
+      };
+      detailPane.addEventListener("transitionend", onEnd);
+      settleTimer = setTimeout(finalizeSettle, 190);
+    }
+  };
+
+  document.addEventListener("touchend", onTouchFinish, { passive: true });
+  document.addEventListener("touchcancel", onTouchFinish, { passive: true });
+}
+
 async function bootstrap() {
   applyTheme(state.theme, { persist: false });
   syncLanguage();
   bindThemeSyncEngine();
   bindMobileViewportEngine();
+  bindMobileSwipeGestureEngine();
   bindSelectionQuoteEngine();
   bindVisibilitySyncEngine();
   installUiVersionWatcher();
@@ -2373,19 +3262,6 @@ async function bootstrap() {
     }
   }
   scheduleInitialTopPrefetch();
-  if (document.documentElement.dataset.netWatchBound !== "1") {
-    document.documentElement.dataset.netWatchBound = "1";
-    window.addEventListener("online", () => {
-      state.netStats.online = true;
-      state.netStats.consecutiveFailures = 0;
-      patchNetworkStatusPill();
-      void runActiveLinkProbe();
-    });
-    window.addEventListener("offline", () => {
-      state.netStats.online = false;
-      patchNetworkStatusPill();
-    });
-  }
   if (document.documentElement.dataset.pagehideBound !== "1") {
     document.documentElement.dataset.pagehideBound = "1";
     window.addEventListener("pagehide", () => {
@@ -2393,7 +3269,7 @@ async function bootstrap() {
       persistActiveRightWorkspaceState();
     });
   }
-  startSse();
+  startLiveTransport();
 }
 
 function scheduleInitialTopPrefetch() {
@@ -2670,6 +3546,10 @@ async function loadCockpitData({ initial = false, targetId = state.selectedId, k
         { replace: true }
       );
     }
+  }
+
+  if (initial && !effectiveTargetId && isPhoneViewport()) {
+    state.rightPanelOpen = false;
   }
 
   if (initial && !effectiveTargetId && !isPhoneViewport()) {
@@ -3197,10 +4077,10 @@ function escapeAttrSelectorValue(val) {
   return str.replace(/["\\]/g, "\\$&");
 }
 
-function patchDetailPaneOnly() {
+function patchDetailPaneOnly({ skipHistorySync = false } = {}) {
   const detailPane = document.getElementById("detail-pane-region");
   if (!detailPane) {
-    render();
+    render({ skipHistorySync });
     return;
   }
   const shell = document.getElementById("cockpit-shell") || document.querySelector(".cockpit-shell");
@@ -3213,6 +4093,7 @@ function patchDetailPaneOnly() {
     bodyEl.classList.toggle("mobile-detail-open", Boolean(state.mobileDetailOpen));
     bodyEl.classList.toggle("tablet-drawer-open", Boolean(state.tabletDrawerOpen));
   }
+  patchMobileActiveReturnSlot();
   const listEl = document.getElementById("session-list-region");
   if (listEl) {
     for (const item of listEl.querySelectorAll(".session-item.is-selected")) {
@@ -3263,6 +4144,9 @@ function patchDetailPaneOnly() {
   }
   const composerEl = document.getElementById("composer-input");
   if (composerEl) autoResizeComposer(composerEl);
+  if (!skipHistorySync) {
+    mobileHistory.scheduleSync();
+  }
 }
 
 async function selectSessionById(id) {
@@ -3288,8 +4172,8 @@ async function selectSessionById(id) {
   state.rttPopoverOpen = false;
   state.rttPopoverOrigin = "";
   state.mobileDetailOpen = true;
-  if (state.authenticated && sseSubscribedSessionId !== id) {
-    startSse();
+  if (state.authenticated) {
+    syncLiveSubscription();
   }
 
   const savedAnchor = getSessionReadingAnchor(id);
@@ -3500,6 +4384,9 @@ async function loadWorkspaceFiles(cwd, sub = "", { preserveScroll = false, silen
     state.filesError = res.data?.error || wbCopy().filesOutsideRoots || "Access denied";
     state.filesLastLoadedAt = Date.now();
     patchRightPane();
+  }
+  if (state.authenticated) {
+    syncLiveSubscription();
   }
 }
 
@@ -3902,6 +4789,27 @@ function deriveRelativeWorkspacePath(absPath, baseCwd) {
   if (fullNorm.toLowerCase().startsWith(`${baseNorm.toLowerCase()}/`)) {
     return fullNorm.slice(baseNorm.length + 1);
   }
+  if (state.lightboxImage) {
+    const wb = wbCopy();
+    const img = state.lightboxImage;
+    return `
+      <div class="modal-backdrop is-lightbox-backdrop" data-action="close-modals">
+        <div class="modal-card lightbox-modal-card" data-stop-prop="1">
+          <div class="modal-head hg-hatch">
+            <div class="modal-head-left">
+              <span class="modal-tag">[ ${esc(wb.lightboxTag || "MEDIA // PREVIEW")} ]</span>
+              <h3 class="modal-title">${esc(img.alt || wb.lightboxTitle || "Image Preview")}</h3>
+            </div>
+            <button type="button" class="btn btn-icon btn-compact" data-action="close-modals" aria-label="${esc(UI_COPY.permsModal.close)}">${ICONS.close}</button>
+          </div>
+          <div class="modal-body lightbox-modal-body">
+            <img class="lightbox-img" src="${esc(img.src)}" alt="${esc(img.alt || "")}" />
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   return "";
 }
 
@@ -4552,25 +5460,25 @@ function hasAnyActiveSession() {
 function scheduleAdaptiveBackupPoll() {
   clearTimeout(backupPollTimer);
   if (!state.authenticated || document.hidden) return;
-  const sseHealthy = Boolean(sseSource && sseSource.readyState === 1);
-  const intervalMs = !sseHealthy ? 3_500 : hasAnyActiveSession() ? 5_000 : 20_000;
+  const liveHealthy = isLiveTransportOpen();
+  const intervalMs = !liveHealthy ? 3_500 : hasAnyActiveSession() ? 5_000 : 20_000;
   backupPollTimer = setTimeout(() => {
     if (!state.authenticated || document.hidden) return;
-    void syncVisibleCockpitState({ reason: sseSource?.readyState === 1 ? "pulse" : "poll" });
+    void syncVisibleCockpitState({ reason: isLiveTransportOpen() ? "pulse" : "poll" });
   }, intervalMs);
 }
 
 async function syncVisibleCockpitState({ reason = "pulse" } = {}) {
   if (!state.authenticated || document.hidden) return;
   const now = Date.now();
-  const sseHealthy = Boolean(sseSource && sseSource.readyState === 1);
+  const liveHealthy = isLiveTransportOpen();
   const hasSelectedTimeline = Boolean(
     !state.selectedId ||
       (state.activeDetail?.id === state.selectedId &&
         Array.isArray(state.activeDetail.timeline) &&
         state.activeDetail.timeline.length > 0)
   );
-  if (reason === "pulse" && sseHealthy && !hasAnyActiveSession() && hasSelectedTimeline && now - lastListSyncAt < 12_000) {
+  if (reason === "pulse" && liveHealthy && !hasAnyActiveSession() && hasSelectedTimeline && now - lastListSyncAt < 18_000) {
     scheduleAdaptiveBackupPoll();
     return;
   }
@@ -4639,6 +5547,27 @@ function resolveClientUiVersion() {
     const v = new URL(import.meta.url).searchParams.get("v");
     if (v && /^[0-9a-f]{8,16}$/i.test(v.trim())) return v.trim();
   } catch {}
+  if (state.lightboxImage) {
+    const wb = wbCopy();
+    const img = state.lightboxImage;
+    return `
+      <div class="modal-backdrop is-lightbox-backdrop" data-action="close-modals">
+        <div class="modal-card lightbox-modal-card" data-stop-prop="1">
+          <div class="modal-head hg-hatch">
+            <div class="modal-head-left">
+              <span class="modal-tag">[ ${esc(wb.lightboxTag || "MEDIA // PREVIEW")} ]</span>
+              <h3 class="modal-title">${esc(img.alt || wb.lightboxTitle || "Image Preview")}</h3>
+            </div>
+            <button type="button" class="btn btn-icon btn-compact" data-action="close-modals" aria-label="${esc(UI_COPY.permsModal.close)}">${ICONS.close}</button>
+          </div>
+          <div class="modal-body lightbox-modal-body">
+            <img class="lightbox-img" src="${esc(img.src)}" alt="${esc(img.alt || "")}" />
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   return "";
 }
 
@@ -4692,6 +5621,9 @@ function dismissUiUpdateBanner() {
   state.uiUpdatePending = false;
   state.uiUpdateAutoReloading = false;
   renderToasts();
+  if (!skipHistorySync) {
+    mobileHistory.scheduleSync();
+  }
 }
 
 async function executeScheduledUiReload() {
@@ -4771,11 +5703,16 @@ function bindVisibilitySyncEngine() {
     if (document.hidden) {
       captureAndPersistActiveTimelineAnchor();
       persistActiveRightWorkspaceState();
-      stopSse();
+      scheduleLiveHeartbeat();
       return;
     }
     if (!state.authenticated) return;
-    startSse();
+    scheduleLiveHeartbeat();
+    if (!isLiveTransportOpen()) {
+      startLiveTransport();
+    } else if (liveMode === "ws") {
+      void measureWsPing(3500);
+    }
     void syncVisibleCockpitState({ reason: "resume" });
   });
   window.addEventListener("focus", () => {
@@ -4783,27 +5720,73 @@ function bindVisibilitySyncEngine() {
     const now = Date.now();
     if (now - lastFocusSyncAt < 2000) return;
     lastFocusSyncAt = now;
-    if (!sseSource || sseSource.readyState !== 1) {
-      startSse();
+    if (!isLiveTransportOpen()) {
+      startLiveTransport();
     }
     void syncVisibleCockpitState({ reason: "resume" });
   });
   window.addEventListener("online", () => {
-    if (!state.authenticated || document.hidden) return;
-    sseReconnectAttempts = 0;
-    startSse();
-    void syncVisibleCockpitState({ reason: "resume" });
+    state.netStats.online = true;
+    state.netStats.consecutiveFailures = 0;
+    if (!state.authenticated) return;
+    liveReconnectAttempts = 0;
+    if (!isLiveTransportOpen()) {
+      state.netStats.showOfflineAlert = false;
+      patchNetworkStatusPill();
+      startLiveTransport();
+    } else {
+      clearNetworkGraceAlert({ patch: true });
+      if (liveMode === "ws") void measureWsPing(3500);
+      else void measureHttpPing();
+    }
+    if (!document.hidden) {
+      void syncVisibleCockpitState({ reason: "resume" });
+    }
+  });
+  window.addEventListener("offline", () => {
+    state.netStats.online = false;
+    state.netStats.showOfflineAlert = true;
+    patchNetworkStatusPill();
   });
 }
 
-function buildSseStreamUrl() {
+function buildCurrentSubscriptionPayload({ forceCatchup = false } = {}) {
+  const sessionId = state.selectedId || "";
+  const sinceVersion =
+    sessionId && state.activeDetail?.id === sessionId ? String(state.activeDetail.version || "") : "";
+  const terminalId = state.activeShellId || "";
+  const workspaceCwd = getActiveWorkspaceCwd() || "";
+  const sinceShellSeq = terminalId ? Number(state.shellSeqById.get(terminalId) || 0) : undefined;
+  return {
+    sessionId,
+    sinceVersion,
+    terminalId,
+    workspaceCwd,
+    ...(sinceShellSeq !== undefined ? { sinceShellSeq } : {}),
+    ...(forceCatchup ? { forceCatchup: true } : {}),
+  };
+}
+
+function buildWsStreamUrl() {
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const qs = new URLSearchParams();
-  if (state.selectedId) {
-    qs.set("sessionId", state.selectedId);
-    const ver =
-      state.activeDetail?.id === state.selectedId ? String(state.activeDetail.version || "") : "";
-    if (ver) qs.set("version", ver);
-  }
+  const sub = buildCurrentSubscriptionPayload();
+  if (sub.sessionId) qs.set("sessionId", sub.sessionId);
+  if (sub.sinceVersion) qs.set("version", sub.sinceVersion);
+  if (sub.terminalId) qs.set("terminalId", sub.terminalId);
+  if (sub.workspaceCwd) qs.set("workspaceCwd", sub.workspaceCwd);
+  const suffix = qs.toString();
+  return `${proto}//${window.location.host}/api/ui/ws${suffix ? `?${suffix}` : ""}`;
+}
+
+function buildSseStreamUrl(clientId = "") {
+  const qs = new URLSearchParams();
+  if (clientId) qs.set("clientId", clientId);
+  const sub = buildCurrentSubscriptionPayload();
+  if (sub.sessionId) qs.set("sessionId", sub.sessionId);
+  if (sub.sinceVersion) qs.set("version", sub.sinceVersion);
+  if (sub.terminalId) qs.set("terminalId", sub.terminalId);
+  if (sub.workspaceCwd) qs.set("workspaceCwd", sub.workspaceCwd);
   const suffix = qs.toString();
   return suffix ? `/api/ui/stream?${suffix}` : "/api/ui/stream";
 }
@@ -4997,125 +5980,454 @@ function applySessionDelta(delta) {
   }
 }
 
-function scheduleSseReconnect() {
-  clearTimeout(sseReconnectTimer);
-  if (!state.authenticated || document.hidden) return;
-  const delay = Math.min(10_000, 1000 * Math.pow(2, Math.min(sseReconnectAttempts, 4)));
-  sseReconnectAttempts += 1;
-  sseReconnectTimer = setTimeout(() => {
-    sseReconnectTimer = null;
-    if (!state.authenticated || document.hidden) return;
-    startSse();
+function clearPendingWsPings() {
+  for (const [, entry] of pendingWsPings.entries()) {
+    clearTimeout(entry.timer);
+    try {
+      entry.resolve(null);
+    } catch {}
+  }
+  pendingWsPings.clear();
+}
+
+function scheduleLiveHeartbeat() {
+  clearTimeout(livePingTimer);
+  livePingTimer = null;
+  if (!state.authenticated || !isLiveTransportOpen()) return;
+  const intervalMs = document.hidden ? WS_HEARTBEAT_HIDDEN_MS : WS_HEARTBEAT_VISIBLE_MS;
+  livePingTimer = setTimeout(async () => {
+    livePingTimer = null;
+    if (!state.authenticated || !isLiveTransportOpen()) return;
+    if (liveMode === "ws") {
+      await measureWsPing(5000);
+    } else {
+      await measureHttpPing();
+    }
+    scheduleLiveHeartbeat();
+  }, intervalMs);
+}
+
+function scheduleLiveReconnect() {
+  clearTimeout(liveReconnectTimer);
+  if (!state.authenticated) return;
+  const stepIdx = Math.min(liveReconnectAttempts, RECONNECT_BACKOFF_STEPS_MS.length - 1);
+  const delay = RECONNECT_BACKOFF_STEPS_MS[stepIdx];
+  liveReconnectAttempts += 1;
+  liveReconnectTimer = setTimeout(() => {
+    liveReconnectTimer = null;
+    if (!state.authenticated) return;
+    startLiveTransport();
   }, delay);
 }
 
-function startSseWatchdog() {
-  clearInterval(sseWatchdogTimer);
-  sseWatchdogTimer = setInterval(() => {
+function startLiveWatchdog() {
+  clearInterval(liveWatchdogTimer);
+  liveWatchdogTimer = setInterval(() => {
     if (!state.authenticated || document.hidden) return;
-    const silentMs = Date.now() - sseLastMessageAt;
-    if (sseSource && sseSource.readyState === 1 && silentMs > 22_000) {
-      startSse();
-      void syncVisibleCockpitState({ reason: "sse_watchdog" });
+    const silentMs = Date.now() - liveLastMessageAt;
+    if (liveMode === "ws" && liveWs && liveWs.readyState === WebSocket.OPEN && silentMs > 30_000) {
+      void measureWsPing(3500);
+    } else if (liveMode === "sse" && liveSse && liveSse.readyState === 1 && silentMs > 32_000) {
+      void measureHttpPing().then((rtt) => {
+        if (rtt === null && liveMode === "sse") {
+          startSseFallback();
+          void syncVisibleCockpitState({ reason: "sse_watchdog" });
+        }
+      });
     }
-  }, 8_000);
+  }, 10_000);
 }
 
-function startSse() {
-  stopSse();
-  if (document.hidden || !state.authenticated) return;
+function syncLiveSubscription({ forceCatchup = false } = {}) {
+  if (!state.authenticated) return;
+  const payload = buildCurrentSubscriptionPayload({ forceCatchup });
+  const changed =
+    forceCatchup ||
+    payload.sessionId !== liveSubscribed.sessionId ||
+    payload.terminalId !== liveSubscribed.terminalId ||
+    payload.workspaceCwd !== liveSubscribed.workspaceCwd;
+  if (!changed) return;
+
+  if (liveMode === "ws" && liveWs && liveWs.readyState === WebSocket.OPEN) {
+    liveSubscribed = {
+      sessionId: payload.sessionId,
+      terminalId: payload.terminalId,
+      workspaceCwd: payload.workspaceCwd,
+    };
+    state.netStats.subscribeCount += 1;
+    syncNetMetricsSnapshot();
+    try {
+      liveWs.send(JSON.stringify({ type: "subscribe", ...payload }));
+    } catch {}
+    return;
+  }
+
+  if (liveMode === "sse" && liveSse && liveSse.readyState === 1 && state.transportClientId) {
+    liveSubscribed = {
+      sessionId: payload.sessionId,
+      terminalId: payload.terminalId,
+      workspaceCwd: payload.workspaceCwd,
+    };
+    state.netStats.subscribeCount += 1;
+    syncNetMetricsSnapshot();
+    void fetch("/api/ui/stream/subscribe", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clientId: state.transportClientId, ...payload }),
+    })
+      .then((res) => {
+        if (res.status === 404 && liveMode === "sse") {
+          startSseFallback();
+        }
+      })
+      .catch(() => {});
+    return;
+  }
+
+  if (!liveWs && !liveSse && !liveReconnectTimer) {
+    startLiveTransport();
+  }
+}
+
+async function handleLiveServerMessage(msg) {
+  if (!msg || typeof msg !== "object") return;
+  liveLastMessageAt = Date.now();
+
+  if (msg.type === "pong") {
+    const entry = msg.ts !== undefined && msg.ts !== null ? pendingWsPings.get(msg.ts) : null;
+    if (entry) {
+      clearTimeout(entry.timer);
+      pendingWsPings.delete(msg.ts);
+      const rtt = Math.max(1, Math.round(nowPerfMs() - entry.t0));
+      recordNetworkRtt(rtt);
+      entry.resolve(rtt);
+    }
+    return;
+  }
+
+  if (msg.type === "subscribed") {
+    liveSubscribed = {
+      sessionId: String(msg.sessionId || ""),
+      terminalId: String(msg.terminalId || ""),
+      workspaceCwd: String(msg.workspaceCwd || ""),
+    };
+    syncNetMetricsSnapshot();
+    return;
+  }
+
+  if (document.hidden && msg.type !== "auth_revoked") return;
+
+  if (msg.uiVersion && CLIENT_UI_VERSION && msg.uiVersion !== CLIENT_UI_VERSION) {
+    void checkUiVersionUpdate(msg.uiVersion);
+  }
+  if (msg.type === "connected") {
+    if (msg.clientId) state.transportClientId = String(msg.clientId);
+    if (msg.transport === "ws" || msg.transport === "sse") {
+      liveMode = msg.transport;
+      state.transportMode = msg.transport;
+      state.netStats.transportMode = msg.transport;
+    }
+    liveSubscribed = {
+      sessionId: String(msg.sessionId || ""),
+      terminalId: String(msg.terminalId || ""),
+      workspaceCwd: String(msg.workspaceCwd || ""),
+    };
+    liveReconnectAttempts = 0;
+    clearNetworkGraceAlert({ patch: true });
+    scheduleAdaptiveBackupPoll();
+    syncLiveSubscription();
+    if (state.selectedId && (!state.activeDetail || state.activeDetail.id !== state.selectedId)) {
+      void syncVisibleCockpitState({ reason: "sse_reconnect" });
+    }
+    return;
+  }
+  if (msg.type === "auth_revoked") {
+    state.authenticated = false;
+    stopLiveTransport();
+    window.location.reload();
+    return;
+  }
+  if (msg.type === "session_delta") {
+    applySessionDelta(msg);
+    return;
+  }
+  if (msg.type === "shell_output" || msg.type === "shell_exit" || msg.type === "shell_state") {
+    if (msg.type === "shell_output" && Array.isArray(msg.chunks) && msg.shellId === state.activeShellId) {
+      if (msg.shell) {
+        const idx = state.shells.findIndex((s) => s.id === msg.shellId);
+        if (idx >= 0) state.shells[idx] = msg.shell;
+        else state.shells.push(msg.shell);
+      }
+      const prev = msg.truncated ? [] : state.shellChunksById.get(msg.shellId) || [];
+      const prevSeq = Number(state.shellSeqById.get(msg.shellId) || 0);
+      const fresh = msg.chunks.filter((c) => Number(c?.seq || 0) > prevSeq || msg.truncated);
+      if (fresh.length > 0 || msg.truncated) {
+        state.shellChunksById.set(msg.shellId, [...prev, ...fresh].slice(-800));
+      }
+      if (Number.isFinite(Number(msg.seq))) {
+        state.shellSeqById.set(msg.shellId, Number(msg.seq));
+      }
+      if (state.rightPanelOpen && state.rightTab === "shell") {
+        patchShellViewportOnly();
+      }
+      return;
+    }
+    if (state.rightPanelOpen && state.rightTab === "shell") {
+      if (msg.type === "shell_state") {
+        await loadShellList({ autoSelect: true });
+        patchRightPane();
+      } else if (msg.shellId && msg.shellId === state.activeShellId) {
+        await fetchShellOutput(msg.shellId);
+      }
+    }
+    return;
+  }
+  const reason = msg.type === "pulse" ? "pulse" : "event";
+  await syncVisibleCockpitState({ reason });
+}
+
+function closeActiveSocketsOnly() {
+  clearPendingWsPings();
+  clearTimeout(livePingTimer);
+  livePingTimer = null;
+  if (liveWs) {
+    const oldWs = liveWs;
+    liveWs = null;
+    try {
+      oldWs.onopen = null;
+      oldWs.onmessage = null;
+      oldWs.onerror = null;
+      oldWs.onclose = null;
+      oldWs.close(1000);
+    } catch {}
+  }
+  if (liveSse) {
+    const oldSse = liveSse;
+    liveSse = null;
+    try {
+      oldSse.onopen = null;
+      oldSse.onmessage = null;
+      oldSse.onerror = null;
+      oldSse.close();
+    } catch {}
+  }
+}
+
+function connectWebSocket() {
+  closeActiveSocketsOnly();
+  if (!state.authenticated || !wsSupported) {
+    startSseFallback();
+    return;
+  }
+  liveMode = "ws";
+  state.transportMode = "ws";
+  state.netStats.transportMode = "ws";
+  state.transportState = liveHadConnectedOnce ? "reconnecting" : "connecting";
+  liveLastMessageAt = Date.now();
+  let openedThisAttempt = false;
+
   try {
-    sseSubscribedSessionId = state.selectedId || "";
-    sseLastMessageAt = Date.now();
-    state.sseState = sseHadConnectedOnce ? "reconnecting" : "connecting";
-    const src = new EventSource(buildSseStreamUrl(), { withCredentials: true });
-    sseSource = src;
-    src.onopen = () => {
-      if (sseSource !== src) return;
-      sseLastMessageAt = Date.now();
-      state.sseState = "open";
-      const wasReconnect = sseHadConnectedOnce;
-      sseHadConnectedOnce = true;
-      sseReconnectAttempts = 0;
-      clearTimeout(sseReconnectTimer);
-      sseReconnectTimer = null;
+    const sub = buildCurrentSubscriptionPayload();
+    liveSubscribed = {
+      sessionId: sub.sessionId,
+      terminalId: sub.terminalId,
+      workspaceCwd: sub.workspaceCwd,
+    };
+    const ws = new WebSocket(buildWsStreamUrl());
+    liveWs = ws;
+
+    ws.onopen = () => {
+      if (liveWs !== ws) return;
+      openedThisAttempt = true;
+      wsEverOpened = true;
+      wsConsecutiveOpenFailures = 0;
+      liveLastMessageAt = Date.now();
+      state.transportState = "open";
+      state.transportMode = "ws";
+      state.netStats.transportMode = "ws";
+      state.netStats.wsOpenCount += 1;
+      const wasReconnect = liveHadConnectedOnce;
+      liveHadConnectedOnce = true;
+      if (wasReconnect) state.netStats.reconnectCount += 1;
+      liveReconnectAttempts = 0;
+      clearTimeout(liveReconnectTimer);
+      liveReconnectTimer = null;
+      clearNetworkGraceAlert({ patch: false });
       patchNetworkStatusPill();
       scheduleAdaptiveBackupPoll();
-      if (wasReconnect) {
+      void measureWsPing(3500);
+      scheduleLiveHeartbeat();
+      syncLiveSubscription();
+      if (wasReconnect && !document.hidden) {
         void syncVisibleCockpitState({ reason: "sse_reconnect" });
       }
     };
-    src.onerror = () => {
-      if (sseSource !== src) return;
-      try { src.close(); } catch {}
-      sseSource = null;
-      state.sseState = "reconnecting";
-      patchNetworkStatusPill();
-      scheduleAdaptiveBackupPoll();
-      scheduleSseReconnect();
-    };
-    src.onmessage = async (ev) => {
-      if (sseSource !== src) return;
-      sseLastMessageAt = Date.now();
+
+    ws.onmessage = (ev) => {
+      if (liveWs !== ws) return;
       try {
-        if (document.hidden) return;
         const msg = JSON.parse(ev.data || "{}");
-        if (msg.uiVersion && CLIENT_UI_VERSION && msg.uiVersion !== CLIENT_UI_VERSION) {
-          void checkUiVersionUpdate(msg.uiVersion);
-        }
-        if (msg.type === "connected") {
-          sseReconnectAttempts = 0;
-          scheduleAdaptiveBackupPoll();
-          if (state.selectedId && (!state.activeDetail || state.activeDetail.id !== state.selectedId)) {
-            void syncVisibleCockpitState({ reason: "sse_reconnect" });
-          }
-          return;
-        }
-        if (msg.type === "auth_revoked") {
-          state.authenticated = false;
-          stopSse();
-          window.location.reload();
-          return;
-        }
-        if (msg.type === "session_delta") {
-          applySessionDelta(msg);
-          return;
-        }
-        if (msg.type === "shell_output" || msg.type === "shell_exit" || msg.type === "shell_state") {
-          if (state.rightPanelOpen && state.rightTab === "shell") {
-            if (msg.type === "shell_state") {
-              await loadShellList({ autoSelect: true });
-              patchRightPane();
-            } else if (msg.shellId && msg.shellId === state.activeShellId) {
-              await fetchShellOutput(msg.shellId);
-            }
-          }
-          return;
-        }
-        const reason = msg.type === "pulse" ? "pulse" : "event";
-        await syncVisibleCockpitState({ reason });
+        void handleLiveServerMessage(msg);
       } catch {}
     };
-    startSseWatchdog();
+
+    const handleWsDown = () => {
+      if (liveWs !== ws) return;
+      liveWs = null;
+      clearPendingWsPings();
+      clearTimeout(livePingTimer);
+      livePingTimer = null;
+
+      if (!openedThisAttempt && !wsEverOpened) {
+        wsSupported = false;
+        startSseFallback();
+        return;
+      }
+
+      if (!openedThisAttempt) {
+        wsConsecutiveOpenFailures += 1;
+        if (wsConsecutiveOpenFailures >= 3) {
+          startSseFallback();
+          return;
+        }
+      }
+
+      state.transportState = "reconnecting";
+      armNetworkGraceAlertTimer();
+      patchNetworkStatusPill();
+      scheduleAdaptiveBackupPoll();
+      scheduleLiveReconnect();
+    };
+
+    ws.onerror = () => {
+      // Wait for onclose when handshake closes; if still CONNECTING/CLOSED, handleWsDown handles fallback/retry.
+    };
+    ws.onclose = handleWsDown;
+    startLiveWatchdog();
   } catch {
-    scheduleSseReconnect();
+    if (!wsEverOpened) {
+      wsSupported = false;
+      startSseFallback();
+      return;
+    }
+    armNetworkGraceAlertTimer();
+    scheduleLiveReconnect();
   }
   scheduleAdaptiveBackupPoll();
 }
 
-function stopSse() {
+function startSseFallback() {
+  closeActiveSocketsOnly();
+  if (!state.authenticated) return;
+  try {
+    liveMode = "sse";
+    state.transportMode = "sse";
+    state.netStats.transportMode = "sse";
+    sseClientId = `sse_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    state.transportClientId = sseClientId;
+    const sub = buildCurrentSubscriptionPayload();
+    liveSubscribed = {
+      sessionId: sub.sessionId,
+      terminalId: sub.terminalId,
+      workspaceCwd: sub.workspaceCwd,
+    };
+    liveLastMessageAt = Date.now();
+    state.transportState = liveHadConnectedOnce ? "reconnecting" : "connecting";
+    let sseOpenedThisAttempt = false;
+    const src = new EventSource(buildSseStreamUrl(sseClientId), { withCredentials: true });
+    liveSse = src;
+
+    src.onopen = () => {
+      if (liveSse !== src) return;
+      sseOpenedThisAttempt = true;
+      liveLastMessageAt = Date.now();
+      state.transportState = "open";
+      state.transportMode = "sse";
+      state.netStats.transportMode = "sse";
+      state.netStats.sseOpenCount += 1;
+      const wasReconnect = liveHadConnectedOnce;
+      liveHadConnectedOnce = true;
+      if (wasReconnect) state.netStats.reconnectCount += 1;
+      liveReconnectAttempts = 0;
+      wsConsecutiveOpenFailures = 0;
+      clearTimeout(liveReconnectTimer);
+      liveReconnectTimer = null;
+      clearNetworkGraceAlert({ patch: false });
+      patchNetworkStatusPill();
+      scheduleAdaptiveBackupPoll();
+      void measureHttpPing();
+      scheduleLiveHeartbeat();
+      if (wasReconnect && !document.hidden) {
+        void syncVisibleCockpitState({ reason: "sse_reconnect" });
+      }
+    };
+
+    src.onerror = () => {
+      if (liveSse !== src) return;
+      try {
+        src.close();
+      } catch {}
+      liveSse = null;
+      clearTimeout(livePingTimer);
+      livePingTimer = null;
+      if (!sseOpenedThisAttempt && wsEverOpened && wsSupported) {
+        liveMode = "ws";
+        state.transportMode = "ws";
+        state.netStats.transportMode = "ws";
+      }
+      state.transportState = "reconnecting";
+      armNetworkGraceAlertTimer();
+      patchNetworkStatusPill();
+      scheduleAdaptiveBackupPoll();
+      scheduleLiveReconnect();
+    };
+
+    src.onmessage = (ev) => {
+      if (liveSse !== src) return;
+      try {
+        const msg = JSON.parse(ev.data || "{}");
+        void handleLiveServerMessage(msg);
+      } catch {}
+    };
+
+    startLiveWatchdog();
+  } catch {
+    armNetworkGraceAlertTimer();
+    scheduleLiveReconnect();
+  }
+  scheduleAdaptiveBackupPoll();
+}
+
+function startLiveTransport() {
+  if (!state.authenticated) return;
+  if (isLiveTransportOpen()) {
+    syncLiveSubscription();
+    return;
+  }
+  if (wsSupported && liveMode !== "sse") {
+    connectWebSocket();
+  } else {
+    startSseFallback();
+  }
+}
+
+function stopLiveTransport() {
   clearTimeout(backupPollTimer);
   backupPollTimer = null;
-  clearTimeout(sseReconnectTimer);
-  sseReconnectTimer = null;
-  clearInterval(sseWatchdogTimer);
-  sseWatchdogTimer = null;
-  sseSubscribedSessionId = "";
-  state.sseState = "idle";
-  if (sseSource) {
-    try { sseSource.close(); } catch {}
-    sseSource = null;
-  }
+  clearTimeout(liveReconnectTimer);
+  liveReconnectTimer = null;
+  clearInterval(liveWatchdogTimer);
+  liveWatchdogTimer = null;
+  clearTimeout(livePingTimer);
+  livePingTimer = null;
+  clearTimeout(graceAlertTimer);
+  graceAlertTimer = null;
+  liveSubscribed = { sessionId: "", terminalId: "", workspaceCwd: "" };
+  state.transportClientId = "";
+  state.transportState = "idle";
+  closeActiveSocketsOnly();
+  syncNetMetricsSnapshot();
 }
 
 function matchSessionProjectFilter(s, pf) {
@@ -5626,6 +6938,27 @@ function renderComboListMarkup(kind) {
         : "";
     return `${upHtml}${rowsHtml}${mentionOverflowHtml}`;
   }
+  if (state.lightboxImage) {
+    const wb = wbCopy();
+    const img = state.lightboxImage;
+    return `
+      <div class="modal-backdrop is-lightbox-backdrop" data-action="close-modals">
+        <div class="modal-card lightbox-modal-card" data-stop-prop="1">
+          <div class="modal-head hg-hatch">
+            <div class="modal-head-left">
+              <span class="modal-tag">[ ${esc(wb.lightboxTag || "MEDIA // PREVIEW")} ]</span>
+              <h3 class="modal-title">${esc(img.alt || wb.lightboxTitle || "Image Preview")}</h3>
+            </div>
+            <button type="button" class="btn btn-icon btn-compact" data-action="close-modals" aria-label="${esc(UI_COPY.permsModal.close)}">${ICONS.close}</button>
+          </div>
+          <div class="modal-body lightbox-modal-body">
+            <img class="lightbox-img" src="${esc(img.src)}" alt="${esc(img.alt || "")}" />
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   return "";
 }
 
@@ -6114,6 +7447,27 @@ function renderTimelineHistoryBarContent(detail) {
     );
     return `<span class="timeline-history-end">${esc(label)}</span>`;
   }
+  if (state.lightboxImage) {
+    const wb = wbCopy();
+    const img = state.lightboxImage;
+    return `
+      <div class="modal-backdrop is-lightbox-backdrop" data-action="close-modals">
+        <div class="modal-card lightbox-modal-card" data-stop-prop="1">
+          <div class="modal-head hg-hatch">
+            <div class="modal-head-left">
+              <span class="modal-tag">[ ${esc(wb.lightboxTag || "MEDIA // PREVIEW")} ]</span>
+              <h3 class="modal-title">${esc(img.alt || wb.lightboxTitle || "Image Preview")}</h3>
+            </div>
+            <button type="button" class="btn btn-icon btn-compact" data-action="close-modals" aria-label="${esc(UI_COPY.permsModal.close)}">${ICONS.close}</button>
+          </div>
+          <div class="modal-body lightbox-modal-body">
+            <img class="lightbox-img" src="${esc(img.src)}" alt="${esc(img.alt || "")}" />
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   return "";
 }
 
@@ -6498,11 +7852,12 @@ function renderComposerRingWrapMarkup(detail) {
   `;
 }
 
-function patchRingWrapOnly() {
+function patchRingWrapOnly({ skipHistorySync = false } = {}) {
   const wrap = document.getElementById("composer-ring-wrap");
   if (!wrap || !state.activeDetail) return;
   wrap.outerHTML = renderComposerRingWrapMarkup(state.activeDetail);
   if (state.ringPopoverOpen) positionRingPopover();
+  if (!skipHistorySync) mobileHistory.scheduleSync();
 }
 
 function renderComposerChipsMarkup(detail) {
@@ -6812,6 +8167,27 @@ function renderComposerStopButtonMarkup(detail) {
     const title = UI_COPY.session.stopUnsupported || "Remote stop is not supported on this engine";
     return `<button type="button" class="btn btn-stop-unsupported composer-stop-btn" data-stop-mode="unsupported" disabled title="${esc(title)}" aria-label="${esc(title)}">${ICONS.stop}<span>${esc(label)}</span></button>`;
   }
+  if (state.lightboxImage) {
+    const wb = wbCopy();
+    const img = state.lightboxImage;
+    return `
+      <div class="modal-backdrop is-lightbox-backdrop" data-action="close-modals">
+        <div class="modal-card lightbox-modal-card" data-stop-prop="1">
+          <div class="modal-head hg-hatch">
+            <div class="modal-head-left">
+              <span class="modal-tag">[ ${esc(wb.lightboxTag || "MEDIA // PREVIEW")} ]</span>
+              <h3 class="modal-title">${esc(img.alt || wb.lightboxTitle || "Image Preview")}</h3>
+            </div>
+            <button type="button" class="btn btn-icon btn-compact" data-action="close-modals" aria-label="${esc(UI_COPY.permsModal.close)}">${ICONS.close}</button>
+          </div>
+          <div class="modal-body lightbox-modal-body">
+            <img class="lightbox-img" src="${esc(img.src)}" alt="${esc(img.alt || "")}" />
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   return "";
 }
 
@@ -7093,7 +8469,7 @@ function renderDetailHeaderInnerMarkup(detail) {
       </div>
     </div>
     <div class="detail-header-actions">
-      ${renderLinkRttPillMarkup("mobile-detail-rtt", "mobile-detail")}
+      ${renderNetAlertPillMarkup("detail-net-alert", "mobile-detail-net-alert")}
       ${stopBtnHtml}
       ${rightBtnHtml}
       ${
@@ -9563,6 +10939,27 @@ function renderModalsMarkup() {
     `;
   }
 
+  if (state.lightboxImage) {
+    const wb = wbCopy();
+    const img = state.lightboxImage;
+    return `
+      <div class="modal-backdrop is-lightbox-backdrop" data-action="close-modals">
+        <div class="modal-card lightbox-modal-card" data-stop-prop="1">
+          <div class="modal-head hg-hatch">
+            <div class="modal-head-left">
+              <span class="modal-tag">[ ${esc(wb.lightboxTag || "MEDIA // PREVIEW")} ]</span>
+              <h3 class="modal-title">${esc(img.alt || wb.lightboxTitle || "Image Preview")}</h3>
+            </div>
+            <button type="button" class="btn btn-icon btn-compact" data-action="close-modals" aria-label="${esc(UI_COPY.permsModal.close)}">${ICONS.close}</button>
+          </div>
+          <div class="modal-body lightbox-modal-body">
+            <img class="lightbox-img" src="${esc(img.src)}" alt="${esc(img.alt || "")}" />
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   return "";
 }
 
@@ -9595,7 +10992,7 @@ function renderToasts() {
   stack.innerHTML = items.join("");
 }
 
-function render() {
+function render({ skipHistorySync = false } = {}) {
   const root = document.getElementById("app");
   if (!root) return;
 
@@ -9677,10 +11074,10 @@ function render() {
             ].filter(Boolean);
             return `<a class="brand-code" href="${esc(info?.releaseUrl || "https://github.com/ssesweb/local-mcp/releases/latest")}" target="_blank" rel="noopener noreferrer" title="${esc(tipParts.join("\n"))}" style="color:var(--gold,#dfb053);text-decoration:none;">· v${esc(info?.latestVersion || "")} (${esc(stLabel)})</a>`;
           })()}
-          ${renderLinkRttPillMarkup("desktop-only-rtt", "desktop")}
+          ${renderDesktopNetBadgeMarkup()}
         </div>
         <div class="topbar-actions">
-          ${renderLinkRttPillMarkup("mobile-only-rtt", "mobile-list")}
+          ${renderNetAlertPillMarkup("topbar-net-alert", "topbar-net-alert")}
           ${
             state.capabilities?.agents
               ? `<button type="button" class="btn btn-gold" data-action="open-create">
@@ -9719,6 +11116,7 @@ function render() {
             ${
               state.mobileTopMenuOpen
                 ? `<div class="combo-popover topbar-more-popover" role="menu">
+                    ${renderMobileMoreNetCardMarkup()}
                     <button type="button" class="topbar-more-item" data-action="open-quota">
                       <span class="topbar-more-item-main">${ICONS.gauge}<span>${esc(UI_COPY.session.quotaBtn || "Quota")}</span></span>
                     </button>
@@ -9763,6 +11161,7 @@ function render() {
               >${esc(state.batchMode ? UI_COPY.session.batchDone || "Done" : UI_COPY.session.batchSelect || "Select")}</button>
             </div>
           </div>
+          <div id="mobile-active-return-slot">${renderMobileActiveReturnBarMarkup()}</div>
           <div class="filter-bar">
             <div class="search-filter-row">
               <div class="search-box">
@@ -9996,6 +11395,9 @@ function render() {
     positionComposerPopovers();
   }
   renderToasts();
+  if (!skipHistorySync) {
+    mobileHistory.scheduleSync();
+  }
 }
 
 function advanceSessionListWindow(sessListEl) {
@@ -10039,7 +11441,7 @@ function bindSessionListSentinelObserver(sessListEl) {
   listSentinelObserver.observe(sentinel);
 }
 
-function dismissOpenComboInPlace() {
+function dismissOpenComboInPlace({ skipHistorySync = false } = {}) {
   if (!state.openCombo) return;
   const closedCombo = state.openCombo;
   state.openCombo = "";
@@ -10066,6 +11468,7 @@ function dismissOpenComboInPlace() {
     const ms = resolveComposerModelState(state.activeDetail);
     modelBtn.classList.toggle("is-active", Boolean(ms.savedModel || ms.curEffort));
   }
+  if (!skipHistorySync) mobileHistory.scheduleSync();
 }
 
 // Prevent collapsing text selection before quote pill click fires
@@ -10149,11 +11552,24 @@ document.addEventListener("click", async (e) => {
       menuBtn.classList.remove("is-open");
       menuBtn.setAttribute("aria-expanded", "false");
     }
+    mobileHistory.scheduleSync();
   }
   if (state.rttPopoverOpen && !clickTarget?.closest(".rtt-wrap")) {
     state.rttPopoverOpen = false;
     state.rttPopoverOrigin = "";
     for (const pop of document.querySelectorAll("#rtt-popover")) pop.remove();
+    mobileHistory.scheduleSync();
+  }
+  const previewImgEl =
+    !clickTarget?.closest("[data-action], a") &&
+    clickTarget?.closest?.("img.md-img, img.composer-att-thumb, .wb-image-checker img");
+  if (previewImgEl instanceof HTMLImageElement && (previewImgEl.currentSrc || previewImgEl.src)) {
+    state.lightboxImage = {
+      src: previewImgEl.currentSrc || previewImgEl.src,
+      alt: previewImgEl.alt || "",
+    };
+    render();
+    return;
   }
   const stopProp = e.target.closest("[data-stop-prop]");
   const actionEl = e.target.closest("[data-action]");
@@ -10169,7 +11585,7 @@ document.addEventListener("click", async (e) => {
 
   const action = actionEl.dataset.action;
 
-  if (state.mobileTopMenuOpen && action !== "toggle-topbar-menu") {
+  if (state.mobileTopMenuOpen && action !== "toggle-topbar-menu" && action !== "probe-link-rtt") {
     state.mobileTopMenuOpen = false;
   }
   if (state.rttPopoverOpen && action !== "toggle-rtt-popover" && action !== "probe-link-rtt") {
@@ -10249,15 +11665,22 @@ document.addEventListener("click", async (e) => {
 
   if (action === "toggle-tablet-drawer") {
     state.tabletDrawerOpen = !state.tabletDrawerOpen;
-    if (state.tabletDrawerOpen && isTabletViewport()) state.rightPanelOpen = false;
-    render();
+    if (state.tabletDrawerOpen && isTabletViewport()) {
+      state.rightPanelOpen = false;
+      localStorage.setItem("lmcp_ui_right_open", "0");
+    }
+    patchDrawerClassesOnly();
     return;
   }
 
   if (action === "close-drawers") {
     state.tabletDrawerOpen = false;
-    if (isDrawerRightViewport()) state.rightPanelOpen = false;
-    render();
+    if (isDrawerRightViewport()) {
+      if (state.rightPanelOpen) persistActiveRightWorkspaceState();
+      state.rightPanelOpen = false;
+      localStorage.setItem("lmcp_ui_right_open", "0");
+    }
+    patchDrawerClassesOnly();
     return;
   }
 
@@ -10268,7 +11691,7 @@ document.addEventListener("click", async (e) => {
     state.rightPanelOpen = !state.rightPanelOpen;
     localStorage.setItem("lmcp_ui_right_open", state.rightPanelOpen ? "1" : "0");
     if (state.rightPanelOpen && isTabletViewport()) state.tabletDrawerOpen = false;
-    render();
+    patchDrawerClassesOnly();
     if (state.rightPanelOpen) {
       await syncRightPanelForSession();
     }
@@ -10284,6 +11707,7 @@ document.addEventListener("click", async (e) => {
     localStorage.setItem("lmcp_ui_right_tab", tab);
     patchRightPane();
     await syncRightPanelForSession();
+    syncLiveSubscription();
     if (tab === "shell") {
       focusShellTerminalInput();
     }
@@ -11138,6 +12562,7 @@ document.addEventListener("click", async (e) => {
 
   if (action === "shell-new") {
     await openNewShell();
+    syncLiveSubscription();
     return;
   }
 
@@ -11146,6 +12571,7 @@ document.addEventListener("click", async (e) => {
     if (!sid) return;
     state.activeShellId = sid;
     state.shellCompletions = null;
+    syncLiveSubscription();
     await fetchShellOutput(sid, { full: !state.shellChunksById.has(sid) });
     patchRightPane();
     focusShellTerminalInput();
@@ -11209,6 +12635,7 @@ document.addEventListener("click", async (e) => {
     state.shellCompletions = null;
     state.shells = state.shells.filter((s) => s.id !== closingId);
     state.activeShellId = state.shells[0]?.id || "";
+    syncLiveSubscription();
     patchRightPane();
     return;
   }
@@ -11247,7 +12674,7 @@ document.addEventListener("click", async (e) => {
 
   if (action === "logout") {
     await apiFetch("/api/ui/logout", { method: "POST" });
-    stopSse();
+    stopLiveTransport();
     abortOlderLoad();
     detailCache.clear();
     markdownHtmlCache.clear();
@@ -11337,24 +12764,12 @@ document.addEventListener("click", async (e) => {
   }
 
   if (action === "back-list") {
-    state.mobileDetailOpen = false;
-    state.loadingDetailFor = "";
-    state.showDetailSkeleton = "";
-    clearTimeout(detailSkeletonTimer);
-    if (detailAbort) {
-      try { detailAbort.abort(); } catch {}
-    }
-    const basePath = buildChatBasePath();
-    if (window.history.state?.lmcpFromList) {
-      try { window.history.back(); } catch {}
-    } else if (window.location.pathname !== basePath) {
-      try { window.history.replaceState({ lmcpList: true }, "", basePath); } catch {}
-    }
-    render();
-    const listEl = document.getElementById("session-list-region");
-    if (listEl && state.sessionListScrollTop > 0) {
-      listEl.scrollTop = state.sessionListScrollTop;
-    }
+    enterBackToListState({ useRender: true });
+    return;
+  }
+
+  if (action === "resume-active-session") {
+    resumeActiveSession();
     return;
   }
 
@@ -11616,6 +13031,7 @@ document.addEventListener("click", async (e) => {
     state.showPermsModal = false;
     state.showQuotaModal = false;
     state.filesDeleteModal = null;
+    state.lightboxImage = null;
     closeEnvSecretModalState();
     render();
   }
@@ -11878,13 +13294,14 @@ document.addEventListener("keydown", (e) => {
       patchRingWrapOnly();
     } else if (state.openCombo) {
       dismissOpenComboInPlace();
-    } else if (state.showCreateModal || state.showProjectModal || state.showPermsModal || state.showQuotaModal || state.showEnvSecretModal || state.filesDeleteModal) {
+    } else if (hasAnyOpenModal()) {
       if (state.filesDeleteModal?.deleting) return;
       state.showCreateModal = false;
       state.showProjectModal = false;
       state.showPermsModal = false;
       state.showQuotaModal = false;
       state.filesDeleteModal = null;
+      state.lightboxImage = null;
       closeEnvSecretModalState();
       render();
     } else if (state.filesCreatingKind) {
@@ -11904,10 +13321,12 @@ document.addEventListener("keydown", (e) => {
       render();
     } else if (state.tabletDrawerOpen) {
       state.tabletDrawerOpen = false;
-      render();
+      patchDrawerClassesOnly();
     } else if (state.rightPanelOpen && isDrawerRightViewport()) {
+      persistActiveRightWorkspaceState();
       state.rightPanelOpen = false;
-      render();
+      localStorage.setItem("lmcp_ui_right_open", "0");
+      patchDrawerClassesOnly();
     }
   }
 });

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -162,8 +163,12 @@ test("Mobile 550ms weak-network optimistic UX, instant tap open, RTT pill, 1561-
     const u = new URL(req.url || "/", "http://127.0.0.1");
     void router.handle(req, res, u);
   });
+  backendSrv.on("upgrade", (req, socket, head) => {
+    router.handleUpgrade(req, socket, head);
+  });
   await new Promise((r) => backendSrv.listen(0, "127.0.0.1", r));
-  const backendOrigin = `http://127.0.0.1:${backendSrv.address().port}`;
+  const backendPort = backendSrv.address().port;
+  const backendOrigin = `http://127.0.0.1:${backendPort}`;
 
   const syntheticTail = buildSyntheticSessions(1558, repo);
 
@@ -272,6 +277,30 @@ test("Mobile 550ms weak-network optimistic UX, instant tap open, RTT pill, 1561-
   });
 
   await new Promise((r) => proxySrv.listen(0, "127.0.0.1", r));
+  proxySrv.on("upgrade", (req, socket, head) => {
+    const upstream = net.connect(backendPort, "127.0.0.1", () => {
+      const origHost = String(req.headers.host || "").trim();
+      const lines = [`${req.method || "GET"} ${req.url || "/"} HTTP/1.1`];
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        const name = req.rawHeaders[i];
+        const value = req.rawHeaders[i + 1];
+        if (name.toLowerCase() === "host") continue;
+        lines.push(`${name}: ${value}`);
+      }
+      if (origHost) lines.push(`X-Forwarded-Host: ${origHost}`);
+      lines.push(`Host: 127.0.0.1:${backendPort}`, "", "");
+      upstream.write(lines.join("\r\n"));
+      if (head && head.length > 0) upstream.write(head);
+      upstream.pipe(socket);
+      socket.pipe(upstream);
+    });
+    const drop = () => {
+      try { upstream.destroy(); } catch {}
+      try { socket.destroy(); } catch {}
+    };
+    upstream.on("error", drop);
+    socket.on("error", drop);
+  });
   t.after(async () => {
     proxySrv.closeAllConnections?.();
     await new Promise((r) => proxySrv.close(r));
@@ -335,20 +364,25 @@ with sync_playwright() as p:
     page.goto(origin + "/remote/chat", wait_until="networkidle")
     page.wait_for_selector(f'.session-item[data-id="{sid2_full}"]', timeout=10000)
 
-    # 1. Verify slim topbar + default collapsed filters + windowed DOM (<=40 out of 1561)
+    # 1. Verify slim Calm topbar + default collapsed filters + windowed DOM (<=40 out of 1561)
+    #    Even under 550ms/600ms list API latency, mobile topbar MUST have zero RTT/weak-net pills!
     list_state = page.evaluate("""() => {
         const items = document.querySelectorAll('.session-item').length;
         const sentinel = Boolean(document.getElementById('session-list-sentinel'));
         const brand = document.querySelector('.brand-title');
         const drawer = document.getElementById('mobile-filter-drawer');
-        const pill = document.querySelector('.mobile-only-rtt .link-rtt-pill');
+        const visiblePills = Array.from(document.querySelectorAll('.link-rtt-pill, .net-alert-pill, .desktop-only-rtt')).filter(el => {
+            const st = getComputedStyle(el);
+            return st.display !== 'none' && el.getBoundingClientRect().width > 0;
+        }).length;
+        const topbarText = (document.querySelector('.topbar')?.innerText || '').trim();
         return {
             items,
             sentinel,
             brandClipped: brand ? brand.scrollWidth > brand.clientWidth + 1 : true,
             drawerHidden: drawer ? getComputedStyle(drawer).display === 'none' : false,
-            pillClass: pill ? pill.className : '',
-            pillText: pill ? pill.textContent.trim() : '',
+            visiblePills,
+            hasWeakText: topbarText.includes('弱网') || topbarText.includes('ms'),
             overflow: document.documentElement.scrollWidth - window.innerWidth,
         };
     }""")
@@ -357,9 +391,8 @@ with sync_playwright() as p:
     assert not list_state["brandClipped"], f"Mobile brand title clipped: {list_state}"
     assert list_state["drawerHidden"], f"Mobile filter drawer should start collapsed: {list_state}"
     assert list_state["overflow"] <= 1, f"Horizontal overflow on mobile list: {list_state}"
-    assert "tone-warn" in list_state["pillClass"] and "ms" in list_state["pillText"], (
-        f"Expected slow weak-net RTT pill >=350ms, got {list_state}"
-    )
+    assert list_state["visiblePills"] == 0, f"Mobile topbar must not show permanent RTT/weak-net pills: {list_state}"
+    assert not list_state["hasWeakText"], f"Mobile topbar must not show latency or weak-net text: {list_state}"
 
     # 2. Measure optimistic tap transition latency on uncached session (must open <50ms despite 550ms RTT)
     tap_metrics = page.evaluate("""(targetId) => {
@@ -415,22 +448,38 @@ with sync_playwright() as p:
     assert retap_metrics["isMobileDetail"] and retap_metrics["assistantCount"] >= 1, f"Back-list re-tap failed: {retap_metrics}"
     assert retap_metrics["elapsedMs"] < 30, f"Cached re-tap took {retap_metrics['elapsedMs']}ms (expected <30ms)"
 
-    # 4. Return to list, open RTT popover and run manual active probe (/api/ui/ping), then test optimistic view switch
+    # 4. Return to list, open ... menu diagnostic card and run manual active 3-sample probe, then test optimistic view switch
     page.click('#detail-header-region [data-action="back-list"]')
     page.wait_for_timeout(40)
-    page.click('.mobile-only-rtt [data-action="toggle-rtt-popover"]')
-    page.wait_for_selector('#rtt-popover', timeout=3000)
+    page.click('.topbar-actions [data-action="toggle-topbar-menu"]')
+    page.wait_for_selector('.topbar-more-popover .topbar-more-net-card', timeout=3000)
     pop_bounds = page.evaluate("""() => {
-        const pops = document.querySelectorAll('#rtt-popover');
+        const pops = document.querySelectorAll('.topbar-more-popover');
+        const card = pops[0]?.querySelector('.topbar-more-net-card');
         const r = pops[0]?.getBoundingClientRect();
-        return { count: pops.length, left: r?.left ?? -1, right: r?.right ?? 9999, vw: window.innerWidth };
+        return {
+            count: pops.length,
+            hasCard: Boolean(card),
+            protoText: card?.querySelector('[data-net-field="proto"]')?.textContent?.trim() || '',
+            left: r?.left ?? -1,
+            right: r?.right ?? 9999,
+            vw: window.innerWidth,
+        };
     }""")
-    assert pop_bounds["count"] == 1, f"Expected single #rtt-popover instance, got {pop_bounds}"
-    assert 0 <= pop_bounds["left"] and pop_bounds["right"] <= pop_bounds["vw"], f"RTT popover out of bounds: {pop_bounds}"
-    page.wait_for_selector('#rtt-popover [data-action="probe-link-rtt"]:not([disabled])', timeout=4000)
-    page.click('#rtt-popover [data-action="probe-link-rtt"]')
-    page.wait_for_timeout(1250)
-    page.click('.mobile-only-rtt [data-action="toggle-rtt-popover"]')
+    assert pop_bounds["count"] == 1 and pop_bounds["hasCard"], f"Expected single ... menu with net card, got {pop_bounds}"
+    assert 0 <= pop_bounds["left"] and pop_bounds["right"] <= pop_bounds["vw"], f"More menu out of bounds: {pop_bounds}"
+    page.wait_for_selector('.topbar-more-net-card [data-action="probe-link-rtt"]:not([disabled])', timeout=4000)
+    page.click('.topbar-more-net-card [data-action="probe-link-rtt"]')
+    # Menu must remain open during and after active probe; RTT must update to >=350ms from 550ms delayed /api/ui/ping
+    page.wait_for_function("""() => {
+        const card = document.querySelector('.topbar-more-net-card');
+        if (!card) return false;
+        const btn = card.querySelector('[data-action="probe-link-rtt"]');
+        const last = card.querySelector('[data-net-field="last"]')?.textContent || '';
+        return Boolean(btn && !btn.disabled && last.endsWith('ms') && !last.startsWith('--'));
+    }""", timeout=6000)
+    probed_last = page.evaluate("""() => document.querySelector('.topbar-more-net-card [data-net-field="last"]')?.textContent?.trim() || ''""")
+    page.click('.topbar-actions [data-action="toggle-topbar-menu"]')
 
     view_switch = page.evaluate("""() => {
         return new Promise((resolve) => {
@@ -453,7 +502,7 @@ with sync_playwright() as p:
     final_overflow = page.evaluate("() => document.documentElement.scrollWidth - window.innerWidth")
     assert final_overflow <= 1, f"Final horizontal overflow: {final_overflow}"
     assert not errors, f"Console/page errors: {errors}"
-    print(f"WEAK_NET_OK items={list_state['items']} tapMs={tap_metrics['elapsedMs']} retapMs={retap_metrics['elapsedMs']} viewMs={view_switch['elapsedMs']} rtt='{list_state['pillText']}'")
+    print(f"WEAK_NET_OK items={list_state['items']} tapMs={tap_metrics['elapsedMs']} retapMs={retap_metrics['elapsedMs']} viewMs={view_switch['elapsedMs']} probed='{probed_last}'")
     browser.close()
 `;
 

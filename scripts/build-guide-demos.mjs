@@ -264,21 +264,23 @@ STAGE_CSS_JS = """
     'canvas { display: none !important; }',
     'main > footer { display: none !important; }',
     '* { caret-color: transparent !important; }',
-    '[aria-live="polite"] > div:not(:last-child) { display: none !important; }'
+    '[aria-live="polite"] > :not(:last-child) { display: none !important; }'
   ].join('\\n');
   document.head.appendChild(style);
 
   window.__hideCurrentToasts = () => {
-    document.querySelectorAll('[aria-live="polite"] > div').forEach((n) => {
+    document.querySelectorAll('[data-toast-stack="true"] > *').forEach((n) => {
       n.style.display = 'none';
     });
   };
 
   window.__placeToastAt = (topPx, rightPx) => {
-    const el = document.querySelector('[aria-live="polite"]');
+    const el = document.querySelector('[data-toast-stack="true"]') || document.querySelector('[aria-live="polite"]');
     if (!el) return;
     el.style.bottom = 'auto';
     el.style.left = 'auto';
+    el.style.transform = 'none';
+    el.style.width = 'auto';
     el.style.top = Math.round(topPx) + 'px';
     el.style.right = Math.round(rightPx) + 'px';
     el.style.alignItems = 'flex-end';

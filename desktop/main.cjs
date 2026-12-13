@@ -432,6 +432,26 @@ class McpDesktopApplication {
     return profile;
   }
 
+  isMainWindowVisibleForeground() {
+    const win = this.win;
+    return Boolean(win && !win.isDestroyed() && win.isVisible() && !win.isMinimized());
+  }
+
+  sendInAppToast(message, { isError = false, durationMs = 0 } = {}) {
+    const msg = String(message || "").trim();
+    if (!msg || !this.isMainWindowVisibleForeground()) return false;
+    try {
+      this.win.webContents.send("mcp-desktop:toast", {
+        message: msg,
+        isError: Boolean(isError),
+        ...(Number(durationMs) > 0 ? { durationMs: Number(durationMs) } : {}),
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   emitWindowActivity(patch = {}) {
     const next = { ...this.winActivity, ...patch };
     if (
@@ -716,6 +736,7 @@ class McpDesktopApplication {
           this.showSystemNotice({
             title: String(notice.completedTitle || "").replace(/\{ver\}/g, ver),
             body: String(notice.completedBody || "").replace(/\{ver\}/g, ver),
+            skipInAppWhenAlreadyStateNotified: true,
             onClick: () => this.showMainWindow(),
           });
         } else {
@@ -1530,8 +1551,17 @@ async function doOpenDir(){
     this.rebuildTrayMenu(snap);
   }
 
-  showSystemNotice({ title, body, silent = false, onClick = null } = {}) {
+  showSystemNotice({ title, body, silent = false, onClick = null, isError = false, durationMs = 0, skipInAppWhenAlreadyStateNotified = false } = {}) {
     if (IS_SMOKE_TEST || !title) return;
+    if (this.isMainWindowVisibleForeground()) {
+      if (skipInAppWhenAlreadyStateNotified) {
+        return;
+      }
+      const combined = body ? `${String(title).trim()} · ${String(body).trim()}` : String(title).trim();
+      if (this.sendInAppToast(combined, { isError, durationMs })) {
+        return;
+      }
+    }
     try {
       if (Notification?.isSupported?.()) {
         const n = new Notification({
@@ -1820,6 +1850,9 @@ async function doOpenDir(){
         const body = String(tpl.body || "")
           .replace(/\{previousPort\}/g, String(previousPort))
           .replace(/\{nextPort\}/g, String(nextPort));
+        if (this.sendInAppToast(body ? `${title} · ${body}` : title, { isError: false, durationMs: 4200 })) {
+          return;
+        }
         if (Notification?.isSupported?.()) {
           new Notification({ title, body }).show();
         } else if (process.platform === "win32" && typeof this.tray?.displayBalloon === "function") {
@@ -1837,6 +1870,9 @@ async function doOpenDir(){
         const copy = this.getTrayCopy(this.runtime.getSnapshot());
         const title = String(copy?.desktop?.tunnelConflictNotice?.title || "固定隧道冲突，已安全降级");
         const body = String(notice.message || "");
+        if (this.sendInAppToast(body ? `${title} · ${body}` : title, { isError: true, durationMs: 4500 })) {
+          return;
+        }
         if (Notification?.isSupported?.()) {
           new Notification({ title, body }).show();
         } else if (process.platform === "win32" && typeof this.tray?.displayBalloon === "function") {

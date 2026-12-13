@@ -63,6 +63,14 @@ import {
   resolveUiLocale,
 } from "../../src/ui/copy.js";
 import { renderQrSvg } from "../../src/ui/qr.js";
+import {
+  MAX_TOAST_COUNT,
+  TOAST_EXIT_ANIM_MS,
+  enqueueToastItem,
+  markToastLeaving,
+  removeToastItem,
+  resolveToastDuration,
+} from "../../src/ui/public/toast-queue.js";
 
 const VERNIER_TICKS = Array.from({ length: 60 }, (_, i) => i);
 const AUTHOR_WECHAT = "Quiet_Phoenix";
@@ -1890,8 +1898,8 @@ export default function App() {
     };
   }, [showUrlSecret, showKeyInput, showFrpToken, showTsAuthKey]);
   const [providerOpen, setProviderOpen] = useState(false);
-  const [tempShelfOffset, setTempShelfOffset] = useState(0);
-  const [fixedShelfOffset, setFixedShelfOffset] = useState(0);
+  const [tempShelfPage, setTempShelfPage] = useState(0);
+  const [fixedShelfPage, setFixedShelfPage] = useState(0);
   const [manualCommunityOpen, setManualCommunityOpen] = useState(false);
   const [manualGuideOpen, setManualGuideOpen] = useState(false);
   const [autoGuideClosedSession, setAutoGuideClosedSession] = useState(false);
@@ -2356,13 +2364,69 @@ export default function App() {
     };
   }, [hasState, view, liteEffective]);
 
-  const pushToast = (message, isError = false, durationMs = 2200) => {
-    const id = `${Date.now()}-${Math.random()}`;
-    setToasts((prev) => [...prev, { id, message, isError }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, durationMs);
+  const toastTimersRef = useRef(new Map());
+  const pushToastRef = useRef(null);
+
+  const clearToastTimers = (id) => {
+    const entry = toastTimersRef.current.get(id);
+    if (!entry) return;
+    if (entry.autoTimer) clearTimeout(entry.autoTimer);
+    if (entry.exitTimer) clearTimeout(entry.exitTimer);
+    toastTimersRef.current.delete(id);
   };
+
+  const dismissToast = useCallback((id) => {
+    if (!id) return;
+    const prevTimers = toastTimersRef.current.get(id);
+    if (prevTimers?.autoTimer) {
+      clearTimeout(prevTimers.autoTimer);
+      prevTimers.autoTimer = null;
+    }
+    setToasts((prev) => {
+      const { queue, changed } = markToastLeaving(prev, id);
+      return changed ? queue : prev;
+    });
+    if (prevTimers?.exitTimer) return;
+    const exitTimer = setTimeout(() => {
+      clearToastTimers(id);
+      setToasts((prev) => removeToastItem(prev, id));
+    }, TOAST_EXIT_ANIM_MS);
+    toastTimersRef.current.set(id, { autoTimer: null, exitTimer });
+  }, []);
+
+  const pushToast = useCallback((message, isError = false, durationMs = null) => {
+    const text = String(message || "").trim();
+    if (!text) return;
+    const id = `${Date.now()}-${Math.random()}`;
+    const errFlag = Boolean(isError);
+    const dur =
+      Number.isFinite(Number(durationMs)) && Number(durationMs) > 0
+        ? Number(durationMs)
+        : resolveToastDuration(errFlag);
+    setToasts((prev) => {
+      const { queue, evictedIds } = enqueueToastItem(
+        prev,
+        { id, message: text, isError: errFlag, leaving: false },
+        MAX_TOAST_COUNT
+      );
+      for (const eid of evictedIds) {
+        clearToastTimers(eid);
+      }
+      return queue;
+    });
+    const autoTimer = setTimeout(() => {
+      dismissToast(id);
+    }, dur);
+    toastTimersRef.current.set(id, { autoTimer, exitTimer: null });
+  }, [dismissToast]);
+
+  pushToastRef.current = pushToast;
+
+  useEffect(() => () => {
+    for (const id of Array.from(toastTimersRef.current.keys())) {
+      clearToastTimers(id);
+    }
+  }, []);
 
   const langPref = state?.settings?.language || "auto";
   const resolvedLang = useMemo(() => resolveUiLocale(langPref), [langPref]);
@@ -2439,9 +2503,16 @@ export default function App() {
       }
     });
 
+    const offToast = api.onToast?.((payload) => {
+      if (payload?.message) {
+        pushToastRef.current?.(payload.message, Boolean(payload.isError), payload.durationMs);
+      }
+    });
+
     return () => {
       mounted = false;
       offState?.();
+      offToast?.();
     };
   }, []);
 
@@ -3572,11 +3643,9 @@ export default function App() {
                               setProviderOpen(nextOpen);
                               if (nextOpen) {
                                 const tIdx = TEMP_TUNNEL_PROVIDER_IDS.indexOf(curProvider);
-                                const tMax = Math.max(0, TEMP_TUNNEL_PROVIDER_IDS.length - TUNNEL_SHELF_VISIBLE);
-                                setTempShelfOffset(tIdx >= 0 ? Math.max(0, Math.min(tMax, tIdx - (TUNNEL_SHELF_VISIBLE - 1))) : 0);
+                                setTempShelfPage(tIdx >= 0 ? Math.floor(tIdx / TUNNEL_SHELF_VISIBLE) : 0);
                                 const fIdx = FIXED_TUNNEL_PROVIDER_IDS.indexOf(curProvider);
-                                const fMax = Math.max(0, FIXED_TUNNEL_PROVIDER_IDS.length - TUNNEL_SHELF_VISIBLE);
-                                setFixedShelfOffset(fIdx >= 0 ? Math.max(0, Math.min(fMax, fIdx - (TUNNEL_SHELF_VISIBLE - 1))) : 0);
+                                setFixedShelfPage(fIdx >= 0 ? Math.floor(fIdx / TUNNEL_SHELF_VISIBLE) : 0);
                               }
                             }}
                           >
@@ -3585,6 +3654,7 @@ export default function App() {
                                 type="button"
                                 variant="outline"
                                 size="sm"
+                                data-tunnel-provider-trigger="true"
                                 disabled={
                                   state.phase === "connecting" || state.phase === "disconnecting"
                                 }
@@ -3611,38 +3681,40 @@ export default function App() {
                               align="end"
                               side="bottom"
                               sideOffset={8}
-                              className="w-[548px] overflow-hidden p-0"
+                              className="w-[544px] overflow-hidden p-0"
                             >
                               {[
                                 {
                                   key: "temp",
                                   label: dCopy.connect.tempShelfLabel,
                                   ids: TEMP_TUNNEL_PROVIDER_IDS,
-                                  offset: tempShelfOffset,
-                                  setOffset: setTempShelfOffset,
+                                  page: tempShelfPage,
+                                  setPage: setTempShelfPage,
                                 },
                                 {
                                   key: "fixed",
                                   label: dCopy.connect.fixedShelfLabel,
                                   ids: FIXED_TUNNEL_PROVIDER_IDS,
-                                  offset: fixedShelfOffset,
-                                  setOffset: setFixedShelfOffset,
+                                  page: fixedShelfPage,
+                                  setPage: setFixedShelfPage,
                                 },
                               ].map((shelf, shelfIdx) => {
                                 const shelfItems = shelf.ids
                                   .map((id) => tunnelProviders.find((item) => item.id === id))
                                   .filter(Boolean);
-                                const maxOffset = Math.max(0, shelfItems.length - TUNNEL_SHELF_VISIBLE);
-                                const safeOffset = Math.max(0, Math.min(maxOffset, shelf.offset));
+                                const pageCount = Math.max(1, Math.ceil(shelfItems.length / TUNNEL_SHELF_VISIBLE));
+                                const safePage = Math.max(0, Math.min(pageCount - 1, shelf.page));
+                                const startIdx = safePage * TUNNEL_SHELF_VISIBLE;
                                 const visibleItems = shelfItems.slice(
-                                  safeOffset,
-                                  safeOffset + TUNNEL_SHELF_VISIBLE
+                                  startIdx,
+                                  startIdx + TUNNEL_SHELF_VISIBLE
                                 );
-                                const canPage = maxOffset > 0;
-                                const isAtEnd = safeOffset >= maxOffset;
+                                const emptySlots = Math.max(0, TUNNEL_SHELF_VISIBLE - visibleItems.length);
+                                const canPage = pageCount > 1;
+                                const isAtEnd = safePage >= pageCount - 1;
                                 const cyclePage = () => {
                                   if (!canPage) return;
-                                  shelf.setOffset((prev) => (prev >= maxOffset ? 0 : prev + 1));
+                                  shelf.setPage((prev) => (prev >= pageCount - 1 ? 0 : prev + 1));
                                 };
                                 return (
                                   <div
@@ -3655,20 +3727,27 @@ export default function App() {
                                         {shelf.label}
                                       </span>
                                       {canPage && (
-                                        <span className="font-mono text-[13px] tabular-nums text-muted-foreground">
-                                          {safeOffset + 1}/{maxOffset + 1}
+                                        <span
+                                          data-shelf-page-indicator={shelf.key}
+                                          className="font-mono text-[13px] tabular-nums text-muted-foreground"
+                                        >
+                                          {safePage + 1}/{pageCount}
                                         </span>
                                       )}
                                     </div>
                                     <div
-                                      className="grid grid-cols-[repeat(3,minmax(0,1fr))_32px]"
+                                      className={
+                                        canPage
+                                          ? "grid grid-cols-[repeat(3,minmax(0,1fr))_32px]"
+                                          : "grid grid-cols-3"
+                                      }
                                       onWheel={(e) => {
                                         if (!canPage) return;
                                         const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
                                         if (Math.abs(delta) < 6) return;
                                         e.preventDefault();
-                                        shelf.setOffset((prev) =>
-                                          delta > 0 ? Math.min(maxOffset, prev + 1) : Math.max(0, prev - 1)
+                                        shelf.setPage((prev) =>
+                                          delta > 0 ? Math.min(pageCount - 1, prev + 1) : Math.max(0, prev - 1)
                                         );
                                       }}
                                     >
@@ -3678,6 +3757,7 @@ export default function App() {
                                           <button
                                             key={p.id}
                                             type="button"
+                                            data-shelf-card={p.id}
                                             onClick={() => {
                                               setProviderOpen(false);
                                               if (p.id === "tailscale_funnel") {
@@ -3726,7 +3806,15 @@ export default function App() {
                                           </button>
                                         );
                                       })}
-                                      {canPage ? (
+                                      {Array.from({ length: emptySlots }).map((_, emptyIdx) => (
+                                        <div
+                                          key={`empty-${shelf.key}-${emptyIdx}`}
+                                          aria-hidden="true"
+                                          data-shelf-empty={shelf.key}
+                                          className="hg-hatch border-l border-border bg-muted/10 opacity-45 pointer-events-none select-none"
+                                        />
+                                      ))}
+                                      {canPage && (
                                         <button
                                           type="button"
                                           data-shelf-pager={shelf.key}
@@ -3749,11 +3837,11 @@ export default function App() {
                                             />
                                           )}
                                           <span className="flex flex-col items-center gap-1" aria-hidden="true">
-                                            {Array.from({ length: maxOffset + 1 }).map((_, dotIdx) => (
+                                            {Array.from({ length: pageCount }).map((_, dotIdx) => (
                                               <span
                                                 key={dotIdx}
                                                 className={`size-1 rounded-full ${
-                                                  dotIdx === safeOffset
+                                                  dotIdx === safePage
                                                     ? "bg-[#e0ac42] dark:bg-[#dfb053]"
                                                     : "bg-muted-foreground/35"
                                                 }`}
@@ -3761,17 +3849,6 @@ export default function App() {
                                             ))}
                                           </span>
                                         </button>
-                                      ) : (
-                                        <div
-                                          aria-hidden="true"
-                                          className="flex items-center justify-center border-l border-border bg-muted/10 text-muted-foreground/25"
-                                        >
-                                          <ChevronRight
-                                            size={ICON_SIZE.sm}
-                                            strokeWidth={ICON_STROKE}
-                                            className={ICON_CLS.sm}
-                                          />
-                                        </div>
                                       )}
                                     </div>
                                   </div>
@@ -3827,49 +3904,66 @@ export default function App() {
                               </Button>
                             </div>
                           ) : state.settings.cfAuthAuthorized ? (
-                            <div className="flex h-8 items-center gap-1.5">
-                              <Input
-                                type="text"
-                                className="h-8 w-[112px] shrink-0 px-2 font-mono text-[13px]"
-                                placeholder={state.settings.defaultCfAuthPrefix || "mcp-device"}
-                                title={dCopy.connect.cfPrefixTitle}
-                                value={cfPrefixDraft}
-                                onChange={(e) => setCfPrefixDraft(e.target.value)}
-                                onBlur={() => {
-                                  if (
-                                    cfPrefixDraft.trim() !==
-                                    deriveCfPrefix(state.settings)
-                                  ) {
-                                    void commitCfPrefix();
+                            <div className="flex h-8 items-center gap-1.5" data-cf-prefix-row="true">
+                              <div
+                                data-cf-domain-box="true"
+                                className="flex h-8 min-w-0 flex-1 items-center rounded-[2px] border border-input bg-background px-2 transition-colors focus-within:border-[#e0ac42] dark:focus-within:border-[#dfb053]"
+                                title={
+                                  state.settings.cfAuthZoneName
+                                    ? `${cfPrefixDraft.trim() || state.settings.defaultCfAuthPrefix || "mcp-device"}.${state.settings.cfAuthZoneName}`
+                                    : state.settings.cfAuthHostname || dCopy.connect.cfPrefixTitle
+                                }
+                                onMouseDown={(e) => {
+                                  if (e.target instanceof Element && e.target.tagName !== "INPUT") {
+                                    e.preventDefault();
+                                    e.currentTarget.querySelector("input")?.focus();
                                   }
                                 }}
-                                onKeyDown={(e) => {
-                                  if (e.key === "Enter") e.currentTarget.blur();
-                                }}
-                              />
-                              <span
-                                className="min-w-0 flex-1 truncate font-mono text-[13px] text-muted-foreground"
-                                title={
-                                  state.settings.cfAuthHostname
-                                    ? `${dCopy.connect.cfReadyPrefix}${state.settings.cfAuthHostname}`
-                                    : state.settings.cfAuthZoneName || dCopy.connect.cfFillPrefix
-                                }
                               >
-                                .{state.settings.cfAuthZoneName || dCopy.connect.cfDomainPending}
-                              </span>
+                                <input
+                                  type="text"
+                                  aria-label={dCopy.connect.cfPrefixTitle}
+                                  className="min-w-0 flex-1 bg-transparent p-0 font-mono text-[13px] text-foreground outline-none placeholder:text-muted-foreground/60"
+                                  placeholder={state.settings.defaultCfAuthPrefix || "mcp-device"}
+                                  value={cfPrefixDraft}
+                                  onChange={(e) => setCfPrefixDraft(e.target.value)}
+                                  onBlur={() => {
+                                    if (
+                                      cfPrefixDraft.trim() !==
+                                      deriveCfPrefix(state.settings)
+                                    ) {
+                                      void commitCfPrefix();
+                                    }
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") e.currentTarget.blur();
+                                  }}
+                                />
+                                <span className="shrink-0 max-w-[116px] truncate font-mono text-[13px] text-muted-foreground select-none">
+                                  .{state.settings.cfAuthZoneName || dCopy.connect.cfDomainPending}
+                                </span>
+                              </div>
                               <Button
                                 type="button"
                                 variant="outline"
                                 size="xs"
-                                className={getModShortBtnClass(dCopy.connect.randomBtn)}
+                                data-cf-random-btn="true"
+                                className="h-8 w-8 shrink-0 px-0 justify-center"
+                                title={dCopy.connect.randomBtn}
+                                aria-label={dCopy.connect.randomBtn}
                                 onClick={() => void randomizeCfPrefix()}
                               >
-                                {dCopy.connect.randomBtn}
+                                <RefreshCw
+                                  size={ICON_SIZE.sm}
+                                  strokeWidth={ICON_STROKE}
+                                  className={ICON_CLS.sm}
+                                />
                               </Button>
                               <Button
                                 type="button"
                                 variant="outline"
                                 size="xs"
+                                data-cf-switch-btn="true"
                                 className="h-8 w-8 shrink-0 px-0 justify-center"
                                 title={dCopy.connect.switchDomainBtn}
                                 aria-label={dCopy.connect.switchDomainBtn}
@@ -7614,20 +7708,40 @@ export default function App() {
       })()}
 
       <div
-        className="pointer-events-none fixed right-4 bottom-5 z-50 flex flex-col items-end gap-2"
+        data-toast-stack="true"
+        className="hg-toast-stack pointer-events-none fixed top-[44px] left-1/2 z-[95] flex w-[min(440px,calc(100vw-24px))] -translate-x-1/2 flex-col items-center gap-1.5"
         aria-live="polite"
       >
-        {toasts.map((t) => (
-          <div
+        {toasts.slice(-MAX_TOAST_COUNT).map((t) => (
+          <button
             key={t.id}
-            className={`hg-toast-item rounded-[3px] border px-3.5 py-2 text-[13.5px] font-medium shadow-md ${
+            type="button"
+            data-toast-item="true"
+            role={t.isError ? "alert" : "status"}
+            aria-live={t.isError ? "assertive" : "polite"}
+            onClick={() => dismissToast(t.id)}
+            className={`hg-toast-item group pointer-events-auto inline-flex min-h-8 w-fit max-w-full cursor-pointer items-center gap-2 rounded-[3px] border border-l-[2.5px] px-2.5 py-1.5 text-left text-[13px] leading-[1.38] font-medium shadow-md transition-all duration-150 outline-none ${
+              t.leaving ? "is-leaving opacity-0 -translate-y-1.5 pointer-events-none" : ""
+            } ${
               t.isError
-                ? "border-destructive bg-destructive text-white"
-                : "border-[#e0ac42] bg-card text-foreground dark:border-[#dfb053] dark:bg-[#1d1b18] dark:text-[#f2efe9]"
+                ? "is-error border-[#d13838]/40 border-l-[#e55353] bg-[#ffffff] text-[#161513] dark:border-[#e55353]/45 dark:border-l-[#e55353] dark:bg-[#1d1b18] dark:text-[#f2efe9]"
+                : "border-border/90 border-l-[#e0ac42] bg-[#ffffff] text-[#161513] hover:border-[#e0ac42] dark:border-[rgba(242,239,233,0.16)] dark:border-l-[#dfb053] dark:bg-[#1d1b18] dark:text-[#f2efe9] dark:hover:border-[#dfb053]"
             }`}
           >
-            {t.message}
-          </div>
+            <span
+              className={`size-1.5 shrink-0 rounded-full ${
+                t.isError ? "bg-[#e55353]" : "bg-[#e0ac42] dark:bg-[#dfb053]"
+              }`}
+              aria-hidden="true"
+            />
+            <span className="min-w-0 break-words">{t.message}</span>
+            <X
+              size={ICON_SIZE.xs}
+              strokeWidth={ICON_STROKE}
+              className={`${ICON_CLS.xs} shrink-0 text-muted-foreground opacity-70 transition-opacity group-hover:opacity-100`}
+              aria-hidden="true"
+            />
+          </button>
         ))}
       </div>
     </div>
